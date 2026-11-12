@@ -1,4 +1,4 @@
-# widget-kit
+# windows-widget-kit
 
 Windows 桌面小组件工具包，Rust + windows-rs。`kit/` 是库，`hello/` 是新程序模板。
 
