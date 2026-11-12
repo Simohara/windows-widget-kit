@@ -1,0 +1,4 @@
+#!/bin/sh
+# Enabled per clone with: git config core.hooksPath tools/hooks
+git diff --cached --quiet -- kit hello 'Cargo.*' && exit 0
+exec sh "$(git rev-parse --show-toplevel)/tools/check.sh"

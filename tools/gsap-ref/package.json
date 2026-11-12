@@ -1,0 +1,6 @@
+{
+  "name": "niuma-gsap-reference",
+  "private": true,
+  "scripts": { "generate": "node gen.js" },
+  "dependencies": { "gsap": "3.15.1" }
+}
