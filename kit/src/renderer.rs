@@ -24,6 +24,7 @@ use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::Threading::WaitForSingleObjectEx;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::*;
 use windows_numerics::{Matrix3x2, Vector2};
 
@@ -72,6 +73,19 @@ pub fn window_size(config: Config, scale: f32) -> (i32, i32) {
         ((config.width + 2.0 * MARGIN) * scale).ceil() as i32,
         ((config.height + config.top() + MARGIN) * scale).ceil() as i32,
     )
+}
+
+/// Pixel size of the swap chain: of a plain window the client area, which is never empty here.
+fn pixel_size(hwnd: HWND, config: Config, plain: bool, scale: f32) -> (i32, i32) {
+    if !plain {
+        return window_size(config, scale);
+    }
+    let mut client = RECT::default();
+    // SAFETY: read-only query on the caller's live window; a failure leaves the rect empty.
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut client);
+    }
+    (client.right.max(1), client.bottom.max(1))
 }
 
 fn color(c: Color) -> D2D1_COLOR_F {
@@ -475,6 +489,9 @@ fn path_geometry(d2d: &ID2D1Factory1, data: &str) -> Result<ID2D1PathGeometry1> 
 
 pub struct Renderer<L: Look> {
     config: Config,
+    /// See `Renderer::plain`.
+    plain: bool,
+    translucent: bool,
     fonts: Fonts,
     resources: Option<DeviceResources<L>>,
     scale: f32,
@@ -484,6 +501,9 @@ pub struct Renderer<L: Look> {
 /// Only device-bound objects are discarded on device loss; the widget keeps its font measurer.
 struct DeviceResources<L: Look> {
     config: Config,
+    plain: bool,
+    /// Pixel size of the swap chain.
+    size: (i32, i32),
     swap: IDXGISwapChain1,
     /// Signalled when the swap chain can take a new frame (maximum frame latency 1).
     frame_wait: FrameWait,
@@ -535,12 +555,30 @@ fn device_lost(error: &Error) -> bool {
 
 impl<L: Look> Renderer<L> {
     pub fn new(hwnd: HWND, config: Config) -> Result<Self> {
+        Self::with(hwnd, config, false)
+    }
+
+    /// For a window whose frame the system draws: the scene fills the client area from its top-left corner and
+    /// takes its size. No margin, shadow, outline or rounding. `Scene::height` is the client area's height.
+    pub fn plain(hwnd: HWND) -> Result<Self> {
+        let config = Config {
+            width: 0.0,
+            height: 0.0,
+            head: 0.0,
+            radius: 0.0,
+        };
+        Self::with(hwnd, config, true)
+    }
+
+    fn with(hwnd: HWND, config: Config, plain: bool) -> Result<Self> {
         let fonts = Fonts::new(L::font_files())?;
-        let resources = DeviceResources::new(hwnd, fonts.clone(), config)?;
+        let resources = DeviceResources::new(hwnd, fonts.clone(), config, plain)?;
         // SAFETY: queries on the caller's live window.
         let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
         Ok(Self {
             config,
+            plain,
+            translucent: false,
             scale: resources.scale,
             fonts,
             resources: Some(resources),
@@ -556,21 +594,33 @@ impl<L: Look> Renderer<L> {
         Box::new(self.fonts.clone())
     }
 
+    /// Set while the scene's ground lets the desktop through: ClearType needs an opaque one, so text turns grayscale.
+    pub fn set_translucent(&mut self, translucent: bool) {
+        if self.translucent != translucent {
+            self.translucent = translucent;
+            if let Some(r) = &mut self.resources {
+                r.set_translucent(translucent);
+            }
+        }
+    }
+
     /// Run before waiting for a frame: a replaced swap chain needs its own frame slot.
     pub fn prepare(&mut self, hwnd: HWND, refresh_text: bool) -> Result<bool> {
         let result = (|| {
             if self.resources.is_none() {
-                self.resources = Some(DeviceResources::new(hwnd, self.fonts.clone(), self.config)?);
+                let mut resources = DeviceResources::new(hwnd, self.fonts.clone(), self.config, self.plain)?;
+                resources.set_translucent(self.translucent);
+                self.resources = Some(resources);
             }
             let r = self.resources.as_mut().ok_or(Error::from(E_POINTER))?;
             // SAFETY: queries and resource updates on the caller's window and our live COM objects.
             unsafe {
                 let dpi = GetDpiForWindow(hwnd).max(96) as f32;
                 let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-                if r.scale != dpi / 96.0 {
+                let (w, h) = pixel_size(hwnd, self.config, self.plain, dpi / 96.0);
+                if r.scale != dpi / 96.0 || r.size != (w, h) {
                     r.dc.SetTarget(None::<&ID2D1Image>);
                     r.target = None;
-                    let (w, h) = window_size(self.config, dpi / 96.0);
                     r.swap.ResizeBuffers(
                         0,
                         w as u32,
@@ -596,7 +646,10 @@ impl<L: Look> Renderer<L> {
                     r.target = Some(target);
                     r.dc.SetDpi(dpi, dpi);
                     r.scale = dpi / 96.0;
-                    r.shadow = r.make_shadow()?;
+                    r.resized((w, h));
+                    if !r.plain {
+                        r.shadow = r.make_shadow()?;
+                    }
                     r.buffers = [None, None];
                 }
                 if refresh_text || monitor != self.monitor || self.scale != r.scale {
@@ -662,12 +715,12 @@ impl<L: Look> Renderer<L> {
 impl<L: Look> DeviceResources<L> {
     /// Sets up drawing for `hwnd`, which must have `WS_EX_NOREDIRECTIONBITMAP`. The scale comes from the
     /// window's DPI and the swap chain is `window_size(scale)` pixels; the caller gives the window that size.
-    fn new(hwnd: HWND, fonts: Fonts, config: Config) -> Result<Self> {
+    fn new(hwnd: HWND, fonts: Fonts, config: Config, plain: bool) -> Result<Self> {
         // SAFETY: device, swap-chain and composition setup; every pointer passed is a live local and
         // `hwnd` is the caller's live window.
         unsafe {
             let dpi = GetDpiForWindow(hwnd) as f32;
-            let (width, height) = window_size(config, dpi / 96.0);
+            let (width, height) = pixel_size(hwnd, config, plain, dpi / 96.0);
 
             // WARP only: a hardware device costs about 50 MB more private memory (the display driver).
             let mut d3d = None;
@@ -759,6 +812,8 @@ impl<L: Look> DeviceResources<L> {
             )?;
             let mut resources = Self {
                 config,
+                plain,
+                size: (width, height),
                 swap,
                 frame_wait,
                 dc,
@@ -779,9 +834,48 @@ impl<L: Look> DeviceResources<L> {
                 icons: HashMap::new(),
                 images: HashMap::new(),
             };
-            resources.shadow = resources.make_shadow()?;
+            resources.resized((width, height));
+            if !plain {
+                resources.shadow = resources.make_shadow()?;
+            }
             Ok(resources)
         }
+    }
+
+    /// Takes over the new pixel size; a plain window's box is all of it.
+    fn resized(&mut self, size: (i32, i32)) {
+        self.size = size;
+        if self.plain {
+            self.config.width = size.0 as f32 / self.scale;
+            self.config.height = size.1 as f32 / self.scale;
+        }
+    }
+
+    fn set_translucent(&mut self, translucent: bool) {
+        self.buffers = [None, None];
+        // SAFETY: a state change on our own context.
+        unsafe {
+            self.dc.SetTextAntialiasMode(if translucent {
+                D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE
+            } else {
+                D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE
+            });
+        }
+    }
+
+    /// Left edge of the scene box in the target.
+    fn margin(&self) -> f32 {
+        if self.plain { 0.0 } else { MARGIN }
+    }
+
+    /// Bottom edge of the scene box in the target.
+    fn bottom(&self) -> f32 {
+        self.config.height + if self.plain { 0.0 } else { self.config.top() }
+    }
+
+    /// Top edge of a scene box `height` tall: it stands on the bottom edge, in a plain window it hangs from the top.
+    fn top(&self, height: f32) -> f32 {
+        if self.plain { 0.0 } else { self.bottom() - height }
     }
 
     fn make_shadow(&self) -> Result<ID2D1Bitmap1> {
@@ -869,12 +963,12 @@ impl<L: Look> DeviceResources<L> {
     /// Draws one frame and presents it. The scene box is `scene.height` tall and sits on the fixed
     /// bottom edge of the full-height content area.
     pub fn render(&mut self, scene: &Scene<L>) -> Result<()> {
-        let top = self.config.top() + self.config.height - scene.height;
+        let (margin, top) = (self.margin(), self.top(scene.height));
         let frame = D2D_RECT_F {
-            left: MARGIN,
+            left: margin,
             top,
-            right: MARGIN + self.config.width,
-            bottom: self.config.top() + self.config.height,
+            right: margin + self.config.width,
+            bottom: self.bottom(),
         };
         let dirty = self.damage(scene);
         // shortcut: an identical forced redraw uses DXGI's full-frame fallback; skip it if these become frequent.
@@ -895,7 +989,7 @@ impl<L: Look> DeviceResources<L> {
         // SAFETY: Direct2D and DXGI calls on resources this struct owns; structs passed by pointer are
         // locals that outlive each call.
         unsafe {
-            let shape = if dirty.is_none() {
+            let shape = if dirty.is_none() && !self.plain {
                 let shape = self.dc.CreateCommandList()?;
                 self.dc.SetTarget(&shape);
                 self.dc.BeginDraw();
@@ -935,8 +1029,8 @@ impl<L: Look> DeviceResources<L> {
                     if let Some(dirty) = &region
                         && !matches!(item.kind, Kind::PushClip { .. })
                         && let Some(r) = bound
-                        && (MARGIN + r.right() + 2.0 <= dirty.left
-                            || MARGIN + r.x - 2.0 >= dirty.right
+                        && (margin + r.right() + 2.0 <= dirty.left
+                            || margin + r.x - 2.0 >= dirty.right
                             || top + r.bottom() + 2.0 <= dirty.top
                             || top + r.y - 2.0 >= dirty.bottom)
                     {
@@ -950,9 +1044,8 @@ impl<L: Look> DeviceResources<L> {
                 self.dc.PopAxisAlignedClip();
                 // Then the window's own shape around them: what lies outside the rounded box is erased, which
                 // rounds the corners; the 1-DIP outline goes just outside the edge; the shadow goes underneath.
-                if region.is_none() {
+                if let Some(shape) = &shape {
                     // Use the original native mask, restricted to the corner pixels it can change.
-                    let shape = shape.as_ref().ok_or(Error::from(E_POINTER))?;
                     for (x, y) in [
                         (frame.left, frame.top),
                         (frame.right - self.config.radius, frame.top),
@@ -1019,7 +1112,7 @@ impl<L: Look> DeviceResources<L> {
                             self.draw(&item.kind, scene.height, &mut clips)?;
                         }
                     }
-                } else {
+                } else if region.is_some() {
                     self.dc.PopAxisAlignedClip();
                 }
             }
@@ -1133,24 +1226,29 @@ impl<L: Look> DeviceResources<L> {
                 }
             }
             // Include antialiasing and icon strokes, and align the clear to whole pixels.
-            let top = self.config.top() + self.config.height - scene.height;
-            let r = D2D_RECT_F {
-                left: ((MARGIN + bounds.x - 2.0) * self.scale).floor() / self.scale,
+            let (margin, top) = (self.margin(), self.top(scene.height));
+            let mut r = D2D_RECT_F {
+                left: ((margin + bounds.x - 2.0) * self.scale).floor() / self.scale,
                 top: ((top + bounds.y - 2.0) * self.scale).floor() / self.scale,
-                right: ((MARGIN + bounds.right() + 2.0) * self.scale).ceil() / self.scale,
+                right: ((margin + bounds.right() + 2.0) * self.scale).ceil() / self.scale,
                 bottom: ((top + bounds.bottom() + 2.0) * self.scale).ceil() / self.scale,
             };
             if !changed {
                 continue;
             }
-            if r.left <= MARGIN + self.config.radius
+            if self.plain {
+                // nothing is drawn around the box: a change at its edge needs no more than the change itself
+                r.left = r.left.max(0.0);
+                r.top = r.top.max(0.0);
+                r.right = r.right.min(self.config.width);
+                r.bottom = r.bottom.min(self.config.height);
+            } else if r.left <= MARGIN + self.config.radius
                 || r.right >= MARGIN + self.config.width - self.config.radius
                 || r.top <= top + self.config.radius
-                || r.bottom >= self.config.top() + self.config.height - self.config.radius
+                || r.bottom >= self.bottom() - self.config.radius
             {
                 return None;
             }
-            let mut r = r;
             let mut i = 0;
             while i < regions.len() {
                 let other = regions[i];
@@ -1211,11 +1309,11 @@ impl<L: Look> DeviceResources<L> {
     /// Draws one item of a scene box `height` tall. `clips` records each open clip: true for a rounded
     /// one (a layer), false for an axis-aligned one.
     fn draw(&mut self, kind: &Kind<L>, height: f32, clips: &mut Vec<bool>) -> Result<()> {
-        let top = self.config.top() + self.config.height - height;
+        let (margin, top) = (self.margin(), self.top(height));
         let rect = |r: Rect| D2D_RECT_F {
-            left: MARGIN + r.x,
+            left: margin + r.x,
             top: place(r.y, top),
-            right: MARGIN + r.right(),
+            right: margin + r.right(),
             bottom: place(r.bottom(), top),
         };
         // A square fill or clip that reaches an edge of the scene box is extended past it, so the frame clip
@@ -1300,7 +1398,7 @@ impl<L: Look> DeviceResources<L> {
                     self.brush.SetColor(&color(*c));
                     self.dc.DrawTextLayout(
                         Vector2 {
-                            X: MARGIN + left,
+                            X: margin + left,
                             Y: place(baseline - line_baseline, top),
                         },
                         &layout,
@@ -1340,7 +1438,7 @@ impl<L: Look> DeviceResources<L> {
                         M12: 0.0,
                         M21: 0.0,
                         M22: r.h / view_h,
-                        M31: MARGIN + r.x,
+                        M31: margin + r.x,
                         M32: place(r.y, top),
                     };
                     // An upright icon keeps the plain matrix, and with it its exact pixels.
