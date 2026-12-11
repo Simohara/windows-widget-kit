@@ -18,3 +18,4 @@ macro_rules! shell_tests {
     };
 }
 pub mod shell;
+pub mod window;

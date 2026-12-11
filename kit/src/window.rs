@@ -1,0 +1,618 @@
+//! One ordinary window: its title bar, taskbar button, minimising and sizing are the system's, the client area is
+//! drawn from a [`Scene`]. It can turn into a small panel without a frame that stays above other windows, and back.
+//! For a borderless desktop widget with its own shadow and a tray icon, see [`crate::shell`].
+
+use crate::renderer::Renderer;
+use crate::scene::{Look, Scene, TextMeasure};
+pub use crate::shell::Pointer;
+use std::cell::RefCell;
+use std::time::Instant;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmFlush, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::*;
+
+/// Sizes are the client area's, in DIPs.
+#[derive(Clone, Copy)]
+pub struct Config {
+    pub title: &'static str,
+    /// Window class name, unique to the application.
+    pub class: &'static str,
+    pub size: (f32, f32),
+    pub min: (f32, f32),
+    /// Resource id of the icon in the exe.
+    pub icon: Option<u16>,
+}
+
+/// Wakes the window from any thread: `App::woken` runs on the window's thread, then a frame is drawn.
+#[derive(Clone, Copy)]
+pub struct Waker(isize);
+
+impl Waker {
+    pub fn wake(&self) {
+        // SAFETY: posting to a window that is gone fails without effect.
+        unsafe {
+            let _ = PostMessageW(Some(HWND(self.0 as _)), WM_WAKE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+pub struct Start {
+    pub measure: Box<dyn TextMeasure>,
+    pub waker: Waker,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Op {
+    /// A new client height, at most what fits the screen. The top edge and the width stay. A minimised or
+    /// maximised window has it once it is restored.
+    Height(f32),
+    /// Drop the frame and stay above all other windows, with this client size; see `App::is_drag_area`.
+    Panel(f32, f32),
+    /// Back to the ordinary window, with this client size, moved so that all of it is on the screen.
+    Framed(f32, f32),
+    Quit,
+}
+
+/// What the window shows and how it answers. Coordinates are DIPs from the client area's top-left corner.
+pub trait App {
+    type Look: Look;
+
+    /// Runs before each frame. `now` is in seconds since the start, `scale` in pixels per DIP.
+    fn tick(&mut self, now: f64, size: (f32, f32), scale: f32);
+    /// As high as the size last given to `tick`.
+    fn scene(&self) -> Scene<Self::Look>;
+    /// True while the next frame differs from this one without anything happening.
+    fn animating(&self) -> bool {
+        false
+    }
+    fn woken(&mut self) {}
+    fn pointer(&mut self, _kind: Pointer, _x: f32, _y: f32) {}
+    /// `notches` of the wheel, positive away from the user.
+    fn wheel(&mut self, _x: f32, _y: f32, _notches: f32) {}
+    /// True over something that can be clicked: the cursor is a hand.
+    fn hand(&self) -> bool {
+        false
+    }
+    /// Where a panel is moved by the mouse. The pointer is not reported there.
+    fn is_drag_area(&self, _x: f32, _y: f32) -> bool {
+        true
+    }
+    /// On a panel's drag area.
+    fn double_click(&mut self) {}
+    /// Asked for after every call above. What is asked for while a scene is made happens before that scene shows.
+    fn take_ops(&mut self) -> Vec<Op> {
+        Vec::new()
+    }
+}
+
+const WM_MOUSELEAVE: u32 = 0x02A3; // defined in a `windows` feature nothing else here needs
+const WM_WAKE: u32 = WM_APP + 1;
+/// Frames go on while the system's own loop moves or sizes the window.
+const TIMER_MODAL: usize = 1;
+/// Memory is given back once nothing has moved for a while.
+const TIMER_TRIM: usize = 2;
+const FRAMED: WINDOW_STYLE = WS_OVERLAPPEDWINDOW;
+const PANEL: WINDOW_STYLE = WINDOW_STYLE(WS_POPUP.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
+
+struct Window<A: App> {
+    app: A,
+    config: Config,
+    renderer: Renderer<A::Look>,
+    started: Instant,
+    shown: Option<Scene<A::Look>>,
+    dirty: bool,
+    refresh_text: bool,
+    tracking: bool,
+    panel: bool,
+    failed: Option<Error>,
+}
+
+/// Runs `f` on the window's state. None before it exists, and inside another call on it.
+fn with<A: App, R>(hwnd: HWND, f: impl FnOnce(&mut Window<A>) -> R) -> Option<R> {
+    // SAFETY: the pointer is the RefCell `run` keeps alive until it has cleared this slot, on this thread.
+    let slot = unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<Option<Window<A>>>).as_ref() }?;
+    slot.try_borrow_mut().ok()?.as_mut().map(f)
+}
+
+/// Tells the app something, then does what it asks for.
+fn tell<A: App>(hwnd: HWND, f: impl FnOnce(&mut Window<A>)) {
+    let ops = with::<A, _>(hwnd, |w| {
+        f(w);
+        w.dirty = true;
+        w.app.take_ops()
+    });
+    run_ops::<A>(hwnd, ops.unwrap_or_default());
+}
+
+fn draw<A: App>(hwnd: HWND) {
+    // A size the app asks for while making the scene comes first, and the scene is made again for it.
+    for _ in 0..3 {
+        let ops = with::<A, _>(hwnd, |w| match w.frame(hwnd) {
+            Ok(ops) => ops,
+            Err(error) => {
+                w.failed = Some(error);
+                vec![Op::Quit]
+            }
+        })
+        .unwrap_or_default();
+        if ops.is_empty() {
+            break;
+        }
+        run_ops::<A>(hwnd, ops);
+    }
+}
+
+impl<A: App> Window<A> {
+    fn frame(&mut self, hwnd: HWND) -> Result<Vec<Op>> {
+        let Some((width, height)) = client(hwnd) else {
+            return Ok(Vec::new());
+        };
+        if !self.renderer.prepare(hwnd, self.refresh_text)? {
+            return Ok(Vec::new()); // the device was lost: the next frame makes another
+        }
+        if self.refresh_text {
+            (self.refresh_text, self.shown) = (false, None);
+        }
+        let scale = self.renderer.scale();
+        let size = (width as f32 / scale, height as f32 / scale);
+        self.app.tick(self.started.elapsed().as_secs_f64(), size, scale);
+        let scene = self.app.scene();
+        let ops = self.app.take_ops();
+        if !ops.is_empty() {
+            return Ok(ops);
+        }
+        self.dirty = false;
+        if self.shown.as_ref() == Some(&scene) {
+            if self.app.animating() {
+                // SAFETY: waits for the compositor's next frame, instead of one of ours.
+                unsafe {
+                    let _ = DwmFlush();
+                }
+            }
+            return Ok(ops);
+        }
+        self.renderer.wait_frame();
+        if self.renderer.render(&scene)? {
+            self.shown = Some(scene);
+        } else {
+            (self.shown, self.dirty) = (None, true);
+        }
+        // SAFETY: a timer on our own window; setting it again starts it anew.
+        unsafe {
+            SetTimer(Some(hwnd), TIMER_TRIM, 1000, None);
+        }
+        Ok(ops)
+    }
+}
+
+/// Client size in pixels; None when there is nothing to draw on.
+fn client(hwnd: HWND) -> Option<(i32, i32)> {
+    let mut r = RECT::default();
+    // SAFETY: read-only queries on our own window.
+    unsafe {
+        if IsIconic(hwnd).as_bool() || GetClientRect(hwnd, &mut r).is_err() {
+            return None;
+        }
+    }
+    (r.right > 0 && r.bottom > 0).then_some((r.right, r.bottom))
+}
+
+/// Outer pixel size for a client size, and the work area of the window's monitor, which limits it.
+fn outer(hwnd: HWND, style: WINDOW_STYLE, (width, height): (f32, f32)) -> (i32, i32, RECT) {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: queries on our own window with local out-parameters.
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        let px = |v: f32| (v * dpi as f32 / 96.0).round() as i32;
+        let mut r = RECT {
+            right: px(width),
+            bottom: px(height),
+            ..Default::default()
+        };
+        let _ = AdjustWindowRectExForDpi(&mut r, style, false, WS_EX_NOREDIRECTIONBITMAP, dpi);
+        let _ = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info);
+        let work = info.rcWork;
+        (
+            (r.right - r.left).min(work.right - work.left),
+            (r.bottom - r.top).min(work.bottom - work.top),
+            work,
+        )
+    }
+}
+
+fn run_ops<A: App>(hwnd: HWND, ops: Vec<Op>) {
+    for op in ops {
+        // SAFETY: changes to our own window while no state is borrowed: the messages they send come back here.
+        unsafe {
+            let mut at = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut at);
+            match op {
+                Op::Height(height) => {
+                    let (_, height, _) = outer(hwnd, FRAMED, (0.0, height));
+                    if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
+                        let mut placement = WINDOWPLACEMENT {
+                            length: size_of::<WINDOWPLACEMENT>() as u32,
+                            ..Default::default()
+                        };
+                        if GetWindowPlacement(hwnd, &mut placement).is_ok() {
+                            placement.rcNormalPosition.bottom = placement.rcNormalPosition.top + height;
+                            let _ = SetWindowPlacement(hwnd, &placement);
+                        }
+                    } else {
+                        let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+                        let _ = SetWindowPos(hwnd, None, 0, 0, at.right - at.left, height, flags);
+                    }
+                }
+                Op::Panel(width, height) | Op::Framed(width, height) => {
+                    let panel = matches!(op, Op::Panel(..));
+                    if IsZoomed(hwnd).as_bool() {
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                        let _ = GetWindowRect(hwnd, &mut at);
+                    }
+                    with::<A, _>(hwnd, |w| {
+                        (w.panel, w.dirty) = (panel, true);
+                        w.renderer.set_translucent(panel);
+                    });
+                    let (style, above) = if panel {
+                        (PANEL, HWND_TOPMOST)
+                    } else {
+                        (FRAMED, HWND_NOTOPMOST)
+                    };
+                    let visible = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE.0;
+                    SetWindowLongPtrW(hwnd, GWL_STYLE, (style.0 | visible) as isize);
+                    let (width, height, work) = outer(hwnd, style, (width, height));
+                    let (x, y) = (
+                        at.left.min(work.right - width).max(work.left),
+                        at.top.min(work.bottom - height).max(work.top),
+                    );
+                    let flags = SWP_FRAMECHANGED | SWP_NOACTIVATE;
+                    let _ = SetWindowPos(hwnd, Some(above), x, y, width, height, flags);
+                }
+                Op::Quit => {
+                    let _ = DestroyWindow(hwnd);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// The title bar follows the system's light or dark setting for apps.
+fn title_colour(hwnd: HWND) {
+    let (mut light, mut size) = (1u32, size_of::<u32>() as u32);
+    // SAFETY: a registry read into a local of the stated size, and an attribute of our own window.
+    unsafe {
+        let _ = RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut light).cast()),
+            Some(&mut size),
+        );
+        let dark = BOOL::from(light == 0);
+        let size = size_of::<BOOL>() as u32;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&raw const dark).cast(), size);
+    }
+}
+
+extern "system" fn wndproc<A: App>(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // x and y in lp are signed 16-bit values
+    let point = || POINT {
+        x: lp.0 as i16 as i32,
+        y: (lp.0 >> 16) as i16 as i32,
+    };
+    let dip = |p: POINT, w: &Window<A>| (p.x as f32 / w.renderer.scale(), p.y as f32 / w.renderer.scale());
+    let on_screen = || {
+        let mut p = point();
+        // SAFETY: converts a local point for our own window.
+        unsafe {
+            let _ = ScreenToClient(hwnd, &mut p);
+        }
+        p
+    };
+    let pointer = |kind| {
+        tell::<A>(hwnd, |w| {
+            let (x, y) = dip(point(), w);
+            w.app.pointer(kind, x, y);
+        })
+    };
+    let is_panel = || with::<A, _>(hwnd, |w| w.panel).unwrap_or(false);
+    // SAFETY: standard calls on our own window; the structs passed by pointer outlive them, and the one behind
+    // WM_GETMINMAXINFO and WM_DPICHANGED is the system's for the length of the message.
+    unsafe {
+        match msg {
+            WM_WAKE => tell::<A>(hwnd, |w| w.app.woken()),
+            WM_SIZE => draw::<A>(hwnd), // at once: the system's sizing loop does not return to ours
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_PAINT => {
+                let _ = ValidateRect(Some(hwnd), None);
+                with::<A, _>(hwnd, |w| (w.shown, w.dirty) = (None, true));
+            }
+            WM_ENTERSIZEMOVE => {
+                SetTimer(Some(hwnd), TIMER_MODAL, USER_TIMER_MINIMUM, None);
+            }
+            WM_EXITSIZEMOVE => {
+                let _ = KillTimer(Some(hwnd), TIMER_MODAL);
+                with::<A, _>(hwnd, |w| w.dirty = true); // it may be on another monitor now
+            }
+            WM_TIMER if wp.0 == TIMER_MODAL => {
+                if with::<A, _>(hwnd, |w| w.dirty || w.app.animating()).unwrap_or(false) {
+                    draw::<A>(hwnd);
+                }
+            }
+            WM_TIMER if wp.0 == TIMER_TRIM => {
+                let _ = KillTimer(Some(hwnd), TIMER_TRIM);
+                with::<A, _>(hwnd, |w| w.renderer.trim());
+            }
+            WM_DPICHANGED => {
+                if let Some(r) = (lp.0 as *const RECT).as_ref() {
+                    let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+                    let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, flags);
+                }
+                with::<A, _>(hwnd, |w| w.dirty = true);
+            }
+            WM_GETMINMAXINFO => {
+                if let Some(min) = with::<A, _>(hwnd, |w| (!w.panel).then_some(w.config.min)).flatten()
+                    && let Some(info) = (lp.0 as *mut MINMAXINFO).as_mut()
+                {
+                    let (x, y, _) = outer(hwnd, FRAMED, min);
+                    info.ptMinTrackSize = POINT { x, y };
+                }
+            }
+            WM_SETTINGCHANGE | WM_DISPLAYCHANGE => {
+                title_colour(hwnd);
+                with::<A, _>(hwnd, |w| (w.refresh_text, w.dirty) = (true, true));
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            WM_MOUSEMOVE => {
+                if with::<A, _>(hwnd, |w| !std::mem::replace(&mut w.tracking, true)).unwrap_or(false) {
+                    let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    });
+                }
+                pointer(Pointer::Move);
+            }
+            WM_MOUSELEAVE => tell::<A>(hwnd, |w| {
+                w.tracking = false;
+                w.app.pointer(Pointer::Leave, -1.0, -1.0);
+            }),
+            WM_LBUTTONDOWN => {
+                SetCapture(hwnd);
+                pointer(Pointer::Down);
+            }
+            WM_LBUTTONUP => {
+                let _ = ReleaseCapture();
+                pointer(Pointer::Up);
+            }
+            WM_MOUSEWHEEL => {
+                let p = on_screen();
+                tell::<A>(hwnd, |w| {
+                    let (x, y) = dip(p, w);
+                    w.app.wheel(x, y, (wp.0 >> 16) as i16 as f32 / WHEEL_DELTA as f32);
+                });
+            }
+            WM_SETCURSOR if lp.0 as u16 as u32 == HTCLIENT => {
+                let hand = with::<A, _>(hwnd, |w| w.app.hand()).unwrap_or(false);
+                SetCursor(LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }).ok());
+                return LRESULT(1);
+            }
+            WM_NCHITTEST if is_panel() => {
+                let p = on_screen();
+                let drag = with::<A, _>(hwnd, |w| {
+                    let (x, y) = dip(p, w);
+                    w.app.is_drag_area(x, y)
+                });
+                return LRESULT(if drag == Some(true) { HTCAPTION } else { HTCLIENT } as isize);
+            }
+            WM_NCLBUTTONDBLCLK if is_panel() => tell::<A>(hwnd, |w| w.app.double_click()),
+            WM_DESTROY => PostQuitMessage(0),
+            _ => return DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+    LRESULT(0)
+}
+
+/// Creates the window and runs until it is closed.
+pub fn run<A: App>(config: Config, make: impl FnOnce(Start) -> A) -> Result<()> {
+    let wide = |text: &str| text.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (class, title) = (wide(config.class), wide(config.title));
+    // SAFETY: class and window are made from terminated strings that outlive the calls, with a procedure for this A.
+    let hwnd = unsafe {
+        // fails when a manifest has set it already
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let instance: HINSTANCE = GetModuleHandleW(None)?.into();
+        let icon = config
+            .icon
+            .map(|id| LoadIconW(Some(instance), PCWSTR(id as usize as *const u16)));
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(wndproc::<A>),
+            hInstance: instance,
+            hIcon: icon.transpose()?.unwrap_or_default(),
+            lpszClassName: PCWSTR(class.as_ptr()),
+            ..Default::default()
+        });
+        CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP,
+            PCWSTR(class.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            FRAMED,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            None,
+            None,
+            Some(instance),
+            None,
+        )?
+    };
+    let slot = RefCell::new(None);
+    let result = pump(hwnd, config, &slot, make);
+    // SAFETY: the state goes before the window, and nothing can reach it any more; a closed window is gone already.
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        slot.take();
+        if IsWindow(Some(hwnd)).as_bool() {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+    result
+}
+
+fn pump<A: App>(
+    hwnd: HWND,
+    config: Config,
+    slot: &RefCell<Option<Window<A>>>,
+    make: impl FnOnce(Start) -> A,
+) -> Result<()> {
+    run_ops::<A>(hwnd, vec![Op::Framed(config.size.0, config.size.1)]);
+    title_colour(hwnd);
+    let renderer = Renderer::plain(hwnd)?;
+    let app = make(Start {
+        measure: renderer.measure(),
+        waker: Waker(hwnd.0 as isize),
+    });
+    slot.replace(Some(Window {
+        app,
+        config,
+        renderer,
+        started: Instant::now(),
+        shown: None,
+        dirty: true,
+        refresh_text: true,
+        tracking: false,
+        panel: false,
+        failed: None,
+    }));
+    // SAFETY: `run` owns the slot and clears this pointer before it goes.
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, slot as *const _ as isize);
+    }
+    tell::<A>(hwnd, |_| {});
+    draw::<A>(hwnd); // the first frame is there before the window is
+    // SAFETY: shows our own window, and a standard message loop with a local message.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        let mut msg = MSG::default();
+        loop {
+            let busy = client(hwnd).is_some() && with::<A, _>(hwnd, |w| w.dirty || w.app.animating()).unwrap_or(false);
+            if !busy && GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
+                break;
+            } else if !busy {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                if msg.message == WM_QUIT {
+                    return failure(slot);
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            if with::<A, _>(hwnd, |w| w.dirty || w.app.animating()).unwrap_or(false) {
+                draw::<A>(hwnd);
+            }
+        }
+    }
+    failure(slot)
+}
+
+fn failure<A: App>(slot: &RefCell<Option<Window<A>>>) -> Result<()> {
+    slot.borrow_mut()
+        .as_mut()
+        .and_then(|w| w.failed.take())
+        .map_or(Ok(()), Err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scene::Face;
+    use std::rc::Rc;
+
+    #[derive(Clone, PartialEq, Debug)]
+    struct Plain;
+    impl Look for Plain {
+        type Id = ();
+        type Font = ();
+        type Icon = ();
+        type Image = ();
+        fn font_files() -> &'static [&'static [u8]] {
+            &[]
+        }
+        fn face(_: ()) -> Face {
+            Face {
+                family: "Microsoft YaHei UI",
+                max_weight: 999,
+                fallback: None,
+            }
+        }
+        fn icon(_: ()) -> &'static str {
+            ""
+        }
+        fn image(_: ()) -> &'static [u8] {
+            &[]
+        }
+    }
+
+    /// Asks for one thing per frame and writes down every size it is given.
+    struct Asks(Vec<Op>, Rc<RefCell<Vec<(i32, i32)>>>);
+    impl App for Asks {
+        type Look = Plain;
+        fn tick(&mut self, _: f64, (w, h): (f32, f32), _: f32) {
+            let size = (w.round() as i32, h.round() as i32);
+            if self.1.borrow().last() != Some(&size) {
+                self.1.borrow_mut().push(size);
+            }
+        }
+        fn scene(&self) -> Scene<Plain> {
+            Scene {
+                height: 0.0,
+                items: Vec::new(),
+            }
+        }
+        fn take_ops(&mut self) -> Vec<Op> {
+            self.0.pop().into_iter().collect()
+        }
+    }
+
+    /// The last thing asked for closes the window before it is ever shown.
+    #[test]
+    fn the_client_area_has_the_size_asked_for_with_a_frame_and_without() -> Result<()> {
+        let config = Config {
+            title: "",
+            class: "KitWindowTest",
+            size: (300.0, 200.0),
+            min: (250.0, 100.0),
+            icon: None,
+        };
+        let mut ops = vec![
+            Op::Height(320.0),
+            Op::Panel(120.0, 60.0),
+            Op::Framed(400.0, 240.0),
+            Op::Height(20.0),
+            Op::Quit,
+        ];
+        ops.reverse();
+        let sizes = Rc::<RefCell<_>>::default();
+        run(config, |_| Asks(ops, sizes.clone()))?;
+        assert_eq!(*sizes.borrow(), [(300, 320), (120, 60), (400, 240), (400, 100)]);
+        Ok(())
+    }
+}

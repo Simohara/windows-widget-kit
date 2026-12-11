@@ -93,6 +93,46 @@ mod recovery_tests {
     }
 
     #[test]
+    fn a_plain_renderer_takes_the_size_of_its_window() -> Result<()> {
+        use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        // SAFETY: a hidden test-owned window, destroyed after all rendering resources are released.
+        unsafe {
+            // another test may set it at any moment: pixel sizes change with it
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let (class, ex) = (w!("STATIC"), WS_EX_NOREDIRECTIONBITMAP);
+            let hwnd = CreateWindowExW(ex, class, w!(""), WS_POPUP, 0, 0, 300, 200, None, None, None, None)?;
+            let result = (|| -> Result<()> {
+                let mut renderer = Renderer::<Plain>::plain(hwnd)?;
+                for (w, h) in [(300, 200), (300, 420), (120, 80)] {
+                    SetWindowPos(hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOACTIVATE)?;
+                    assert!(renderer.prepare(hwnd, false)?);
+                    let height = h as f32 / renderer.scale();
+                    let edge = crate::scene::Item {
+                        id: (),
+                        kind: Kind::Fill {
+                            rect: Rect::new(0.0, height - 1.0, 10.0, 1.0),
+                            radius: 0.0,
+                            color: Color::hex(0xffffff, 1.0),
+                        },
+                    };
+                    for items in [vec![], vec![edge.clone()], vec![], vec![edge]] {
+                        renderer.wait_frame();
+                        assert!(renderer.render(&Scene { height, items })?);
+                    }
+                    let resources = renderer.resources.as_ref().ok_or(Error::from(E_POINTER))?;
+                    let desc = resources.swap.GetDesc1()?;
+                    assert_eq!((desc.Width as i32, desc.Height as i32), (w, h));
+                    assert_eq!(resources.config.height, height);
+                }
+                Ok(())
+            })();
+            DestroyWindow(hwnd)?;
+            result
+        }
+    }
+
+    #[test]
     fn recover_only_device_errors() {
         for code in [
             D2DERR_RECREATE_TARGET,

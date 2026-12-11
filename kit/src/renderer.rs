@@ -516,7 +516,8 @@ struct DeviceResources<L: Look> {
     _visual: IDCompositionVisual,
     d2d: ID2D1Factory1,
     brush: ID2D1SolidColorBrush,
-    shadow: ID2D1Bitmap1,
+    /// None in a plain window, which has none.
+    shadow: Option<ID2D1Bitmap1>,
     dxgi: IDXGIDevice3,
     buffers: [Option<Scene<L>>; 2],
     buffer: usize,
@@ -648,7 +649,7 @@ impl<L: Look> Renderer<L> {
                     r.scale = dpi / 96.0;
                     r.resized((w, h));
                     if !r.plain {
-                        r.shadow = r.make_shadow()?;
+                        r.shadow = Some(r.make_shadow()?);
                     }
                     r.buffers = [None, None];
                 }
@@ -818,13 +819,13 @@ impl<L: Look> DeviceResources<L> {
                 frame_wait,
                 dc,
                 scale: dpi / 96.0,
-                target: Some(target.clone()),
+                target: Some(target),
                 dcomp,
                 _composition_target: composition_target,
                 _visual: visual,
                 d2d,
                 brush,
-                shadow: target.clone(),
+                shadow: None,
                 dxgi: dxgi.cast()?,
                 buffers: [None, None],
                 buffer: 0,
@@ -836,7 +837,7 @@ impl<L: Look> DeviceResources<L> {
             };
             resources.resized((width, height));
             if !plain {
-                resources.shadow = resources.make_shadow()?;
+                resources.shadow = Some(resources.make_shadow()?);
             }
             Ok(resources)
         }
@@ -1044,7 +1045,7 @@ impl<L: Look> DeviceResources<L> {
                 self.dc.PopAxisAlignedClip();
                 // Then the window's own shape around them: what lies outside the rounded box is erased, which
                 // rounds the corners; the 1-DIP outline goes just outside the edge; the shadow goes underneath.
-                if let Some(shape) = &shape {
+                if let (Some(shape), Some(shadow)) = (&shape, &self.shadow) {
                     // Use the original native mask, restricted to the corner pixels it can change.
                     for (x, y) in [
                         (frame.left, frame.top),
@@ -1092,7 +1093,7 @@ impl<L: Look> DeviceResources<L> {
                             ..Default::default()
                         });
                         self.dc.DrawImage(
-                            &self.shadow,
+                            shadow,
                             Some(&Vector2 { X: 0.0, Y: source_top }),
                             Some(&D2D_RECT_F {
                                 left: 0.0,
