@@ -81,7 +81,12 @@ mod recovery_tests {
                     resources.scale = 0.5; // force the actual ResizeBuffers/SetDpi path
                     assert!(renderer.prepare(hwnd, true)?);
                     let resources = renderer.resources.as_ref().ok_or(Error::from(E_POINTER))?;
-                    let desc = resources.swap.GetDesc1()?;
+                    let desc = resources
+                        .screen
+                        .as_ref()
+                        .ok_or(Error::from(E_POINTER))?
+                        .swap
+                        .GetDesc1()?;
                     let (w, h) = window_size(CONFIG, renderer.scale());
                     assert_eq!((desc.Width, desc.Height), (w as u32, h as u32));
                 }

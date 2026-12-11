@@ -17,4 +17,5 @@ macro_rules! shell_tests {
         include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/shell_tests.rs"));
     };
 }
+pub mod offscreen;
 pub mod shell;
