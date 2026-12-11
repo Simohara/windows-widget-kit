@@ -3,6 +3,7 @@
 pub mod motion;
 pub mod platform;
 pub mod scene;
+pub mod scroll;
 
 #[cfg(test)]
 macro_rules! renderer_tests {
