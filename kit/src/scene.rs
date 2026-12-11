@@ -121,6 +121,14 @@ pub trait TextMeasure {
     fn width(&self, text: &str, font: Face, size: f32, weight: u16) -> f32;
 }
 
+/// What CSS calls `letter-spacing` (DIPs added after every letter) and `text-decoration`.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct TextStyle {
+    pub spacing: f32,
+    pub underline: bool,
+    pub strike: bool,
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub enum Kind<L: Look> {
     /// Filled rectangle. `radius` 0 = square corners; half the size = circle.
@@ -149,6 +157,19 @@ pub enum Kind<L: Look> {
         weight: u16,
         line_height: f32,
         color: Color,
+    },
+    /// `Text` with letter spacing, an underline or a line through it.
+    Styled {
+        text: String,
+        x: f32,
+        y: f32,
+        align: Align,
+        font: L::Font,
+        size: f32,
+        weight: u16,
+        line_height: f32,
+        color: Color,
+        style: TextStyle,
     },
     /// A line through `points`, like an SVG polyline: flat ends, round joins. `dash`: lengths drawn and left out
     /// in turn, like `stroke-dasharray`; `None` or an impossible pair draws it solid.

@@ -138,6 +138,29 @@ mod recovery_tests {
     }
 
     #[test]
+    fn changed_styled_text_is_redrawn_in_place() -> Result<()> {
+        let text = |spacing, strike| Kind::Styled {
+            text: "Yamato".into(),
+            x: 10.0,
+            y: 8.0,
+            align: Align::Left,
+            font: (),
+            size: 14.0,
+            weight: 400,
+            line_height: 20.0,
+            color: Color::hex(0, 1.0),
+            style: TextStyle {
+                spacing,
+                underline: false,
+                strike,
+            },
+        };
+        let [partial, full] = changed([text(4.0, true), text(0.0, false)])?;
+        assert!(partial == full);
+        Ok(())
+    }
+
+    #[test]
     fn recover_only_device_errors() {
         for code in [
             D2DERR_RECREATE_TARGET,

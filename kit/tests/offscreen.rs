@@ -1,6 +1,6 @@
 //! What a scene looks like, read from its pixels; no window is made.
 use kit::offscreen::{Pixels, pixels, png};
-use kit::scene::{Align, Color, Face, Item, Kind, Look, Rect, Scene};
+use kit::scene::{Align, Color, Face, Item, Kind, Look, Rect, Scene, TextStyle};
 
 #[derive(Clone, PartialEq, Debug)]
 struct Plain;
@@ -135,4 +135,52 @@ fn a_line_has_flat_ends_round_joins_and_dashes() {
     ];
     let solid = drawn(odd.to_vec()).unwrap();
     assert!(light(&solid, 5, 5) && (0..100).all(|x| dark(&solid, x, 20)));
+}
+
+#[test]
+fn styled_text_is_spaced_underlined_and_struck_through() {
+    let word = |style| {
+        let kind = Kind::Styled {
+            text: "ooo".into(),
+            x: 5.0,
+            y: 5.0,
+            align: Align::Left,
+            font: (),
+            size: 20.0,
+            weight: 400,
+            line_height: 30.0,
+            color: BLACK,
+            style,
+        };
+        drawn(vec![kind]).unwrap()
+    };
+    let right = |image: &Pixels| {
+        let dark = |&x: &u32| (0..40).any(|y| image.at(x, y)[0] < 128);
+        (0..100).rev().find(dark).unwrap()
+    };
+    // rows that are dark without a gap from the first letter to the last
+    let rules = |image: &Pixels| {
+        let end = right(image);
+        let unbroken = |&y: &u32| (8..end).all(|x| image.at(x, y)[0] < 160);
+        (0..40).filter(unbroken).collect::<Vec<_>>()
+    };
+    let plain = word(TextStyle::default());
+    assert_eq!(rules(&plain), []);
+
+    let spaced = word(TextStyle {
+        spacing: 6.0,
+        ..Default::default()
+    });
+    assert_eq!(right(&spaced), right(&plain) + 12);
+
+    let under = rules(&word(TextStyle {
+        underline: true,
+        ..Default::default()
+    }));
+    let strike = rules(&word(TextStyle {
+        strike: true,
+        ..Default::default()
+    }));
+    assert!(!under.is_empty() && !strike.is_empty(), "{strike:?} {under:?}");
+    assert!(strike.iter().max() < under.iter().min(), "{strike:?} {under:?}");
 }

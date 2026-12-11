@@ -5,7 +5,7 @@
 //! at the fixed bottom edge, and the window's shadow, 1-DIP outline and configured corners around it.
 //! All coordinates are DIPs; the device context carries the DPI.
 
-use crate::scene::{Align, Color, Face, Kind, Look, Rect, Scene, TextMeasure};
+use crate::scene::{Align, Color, Face, Kind, Look, Rect, Scene, TextMeasure, TextStyle};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem::ManuallyDrop;
@@ -155,6 +155,7 @@ struct TextLayout {
     font: FontKey,
     size: f32,
     weight: u16,
+    style: TextStyle,
     layout: IDWriteTextLayout,
     width: f32,
 }
@@ -303,16 +304,20 @@ impl Fonts {
 
     /// A one-line layout and its width. `None` when there is nothing to draw: empty text, or a size of
     /// zero (the widget shrinks elements to nothing that way).
-    fn layout(&self, text: &str, font: Face, size: f32, weight: u16) -> Result<Option<(IDWriteTextLayout, f32)>> {
+    fn layout(
+        &self,
+        text: &str,
+        font: Face,
+        size: f32,
+        weight: u16,
+        style: TextStyle,
+    ) -> Result<Option<(IDWriteTextLayout, f32)>> {
         if text.is_empty() || size.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
             return Ok(None);
         }
-        if let Some(cached) = self
-            .layouts
-            .borrow()
-            .iter()
-            .find(|c| c.text == text && c.font == Self::key(font) && c.size == size && c.weight == weight)
-        {
+        if let Some(cached) = self.layouts.borrow().iter().find(|c| {
+            c.text == text && c.font == Self::key(font) && c.size == size && c.weight == weight && c.style == style
+        }) {
             return Ok(Some((cached.layout.clone(), cached.width)));
         }
         let utf16: Vec<u16> = text.encode_utf16().collect();
@@ -327,6 +332,17 @@ impl Fonts {
             layout.SetFontSize(size, all)?;
             layout.SetFontWeight(DWRITE_FONT_WEIGHT(face_weight.clamp(1, 999) as i32), all)?;
             layout.SetTypography(&self.features, all)?;
+            if style.spacing != 0.0 {
+                layout
+                    .cast::<IDWriteTextLayout1>()?
+                    .SetCharacterSpacing(0.0, style.spacing, 0.0, all)?;
+            }
+            if style.underline {
+                layout.SetUnderline(true, all)?;
+            }
+            if style.strike {
+                layout.SetStrikethrough(true, all)?;
+            }
             let mut metrics = DWRITE_TEXT_METRICS::default();
             layout.GetMetrics(&mut metrics)?;
             let width = metrics.widthIncludingTrailingWhitespace;
@@ -340,6 +356,7 @@ impl Fonts {
                 font: Self::key(font),
                 size,
                 weight,
+                style,
                 layout: layout.clone(),
                 width,
             });
@@ -351,10 +368,17 @@ impl Fonts {
 impl TextMeasure for Fonts {
     fn width(&self, text: &str, font: Face, size: f32, weight: u16) -> f32 {
         // The trait has no error path: text that cannot be laid out measures as empty.
-        self.layout(text, font, size, weight)
+        self.layout(text, font, size, weight, TextStyle::default())
             .ok()
             .flatten()
             .map_or(0.0, |(_, width)| width)
+    }
+}
+
+fn style_of<L: Look>(kind: &Kind<L>) -> TextStyle {
+    match kind {
+        Kind::Styled { style, .. } => *style,
+        _ => TextStyle::default(),
     }
 }
 
@@ -1353,8 +1377,20 @@ impl<L: Look> DeviceResources<L> {
                 weight,
                 line_height,
                 ..
+            }
+            | Kind::Styled {
+                text,
+                x,
+                y,
+                align,
+                font,
+                size,
+                weight,
+                line_height,
+                ..
             } => {
-                let width = self.fonts.width(text, L::face(*font), *size, *weight);
+                let layout = self.fonts.layout(text, L::face(*font), *size, *weight, style_of(kind));
+                let width = layout.ok().flatten().map_or(0.0, |(_, width)| width);
                 let left = match align {
                     Align::Left => *x,
                     Align::Center => x - width / 2.0,
@@ -1445,8 +1481,21 @@ impl<L: Look> DeviceResources<L> {
                     weight,
                     line_height,
                     color: c,
+                }
+                | Kind::Styled {
+                    text,
+                    x,
+                    y,
+                    align,
+                    font,
+                    size,
+                    weight,
+                    line_height,
+                    color: c,
+                    ..
                 } => {
-                    let Some((layout, width)) = self.fonts.layout(text, L::face(*font), *size, *weight)? else {
+                    let style = style_of(kind);
+                    let Some((layout, width)) = self.fonts.layout(text, L::face(*font), *size, *weight, style)? else {
                         return Ok(());
                     };
                     // A second font in the line can make the layout's own line taller, so the layout is

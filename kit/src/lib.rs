@@ -19,3 +19,4 @@ macro_rules! shell_tests {
 }
 pub mod offscreen;
 pub mod shell;
+pub mod text;
