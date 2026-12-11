@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
+    use crate::scene::Item;
 
     #[test]
     fn short_shadow_slices_never_flip_and_tall_views_keep_the_original_mapping() {
@@ -20,7 +21,7 @@ mod recovery_tests {
     #[derive(Clone, PartialEq, Debug)]
     struct Plain;
     impl Look for Plain {
-        type Id = ();
+        type Id = u8;
         type Font = ();
         type Icon = ();
         type Image = ();
@@ -95,6 +96,45 @@ mod recovery_tests {
             DestroyWindow(hwnd)?;
             result
         }
+    }
+
+    /// On white: the second kind drawn over the first, only where they differ, and drawn alone.
+    fn changed(kinds: [Kind<Plain>; 2]) -> Result<[Vec<u8>; 2]> {
+        let [before, after] = kinds.map(|kind| {
+            let ground = Kind::Fill {
+                rect: Rect::new(0.0, 0.0, 100.0, 40.0),
+                radius: 0.0,
+                color: Color::hex(0xffffff, 1.0),
+            };
+            let items = [ground, kind].into_iter().zip(0..).map(|(kind, id)| Item { id, kind });
+            Scene {
+                height: 40.0,
+                items: items.collect(),
+            }
+        });
+        let fonts = Fonts::new(&[])?;
+        let mut r = DeviceResources::<Plain>::build(None, fonts, CONFIG, true, (150, 60), 1.5)?;
+        r.set_translucent(true);
+        r.render(&before)?;
+        r.render(&before)?;
+        let regions = r.damage(&after).ok_or(Error::from(E_POINTER))?;
+        assert!(regions.iter().all(|r| r.right < 100.0), "a partial redraw");
+        assert_eq!(regions.len(), 1);
+        r.render(&after)?;
+        Ok([r.read()?.2, draw_offscreen(&after, 100.0, 1.5, false)?.2])
+    }
+
+    #[test]
+    fn a_changed_line_is_redrawn_in_place() -> Result<()> {
+        let line = |y, dash| Kind::Line {
+            points: vec![(10.0, 20.0), (30.0, y), (80.0, 12.0)],
+            width: 2.5,
+            color: Color::hex(0x11603f, 1.0),
+            dash,
+        };
+        let [partial, full] = changed([line(5.0, None), line(30.0, Some((4.0, 4.0)))])?;
+        assert!(partial == full);
+        Ok(())
     }
 
     #[test]

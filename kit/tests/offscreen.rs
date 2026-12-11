@@ -95,3 +95,44 @@ fn grayscale_text_has_no_colour_fringes() {
         "the text is there"
     );
 }
+
+#[test]
+fn a_line_has_flat_ends_round_joins_and_dashes() {
+    let line = |points: &[(f32, f32)], dash| Kind::Line {
+        points: points.to_vec(),
+        width: 10.0,
+        color: BLACK,
+        dash,
+    };
+    let dark = |image: &Pixels, x, y| image.at(x, y)[0] < 10;
+    let light = |image: &Pixels, x, y| image.at(x, y)[0] > 245;
+
+    let corner = drawn(vec![line(&[(20.0, 10.0), (60.0, 10.0), (60.0, 35.0)], None)]).unwrap();
+    assert!(dark(&corner, 20, 10) && light(&corner, 19, 10), "flat where it starts");
+    assert!(dark(&corner, 40, 5) && dark(&corner, 40, 14) && light(&corner, 40, 4) && light(&corner, 40, 15));
+    assert!(
+        dark(&corner, 62, 8) && light(&corner, 64, 5),
+        "round outside the corner"
+    );
+
+    let dashed = drawn(vec![line(&[(0.0, 20.0), (100.0, 20.0)], Some((6.0, 4.0)))]).unwrap();
+    for x in 0..100 {
+        assert!(
+            if x % 10 < 6 {
+                dark(&dashed, x, 20)
+            } else {
+                light(&dashed, x, 20)
+            },
+            "{x}"
+        );
+    }
+
+    // what cannot be drawn is left out, and a pattern of nothing is a solid line
+    let odd = [
+        line(&[], None),
+        line(&[(5.0, 5.0)], None),
+        line(&[(0.0, 20.0), (100.0, 20.0)], Some((0.0, 0.0))),
+    ];
+    let solid = drawn(odd.to_vec()).unwrap();
+    assert!(light(&solid, 5, 5) && (0..100).all(|x| dark(&solid, x, 20)));
+}

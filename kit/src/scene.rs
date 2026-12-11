@@ -150,6 +150,14 @@ pub enum Kind<L: Look> {
         line_height: f32,
         color: Color,
     },
+    /// A line through `points`, like an SVG polyline: flat ends, round joins. `dash`: lengths drawn and left out
+    /// in turn, like `stroke-dasharray`; `None` or an impossible pair draws it solid.
+    Line {
+        points: Vec<(f32, f32)>,
+        width: f32,
+        color: Color,
+        dash: Option<(f32, f32)>,
+    },
     /// `opacity` in `[0, 1]`.
     Image {
         image: L::Image,

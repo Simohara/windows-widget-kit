@@ -1171,28 +1171,30 @@ impl<L: Look> DeviceResources<L> {
                 }
             }
             self.dc.EndDraw(None, None)?;
-            let Some(screen) = &self.screen else {
-                return Ok(());
-            };
-            screen
-                .swap
-                .Present1(
-                    1,
-                    DXGI_PRESENT(0),
-                    &DXGI_PRESENT_PARAMETERS {
-                        DirtyRectsCount: pixel_rects.len() as u32,
-                        pDirtyRects: if pixel_rects.is_empty() {
-                            std::ptr::null_mut()
-                        } else {
-                            pixel_rects.as_mut_ptr()
+            if let Some(screen) = &self.screen {
+                screen
+                    .swap
+                    .Present1(
+                        1,
+                        DXGI_PRESENT(0),
+                        &DXGI_PRESENT_PARAMETERS {
+                            DirtyRectsCount: pixel_rects.len() as u32,
+                            pDirtyRects: if pixel_rects.is_empty() {
+                                std::ptr::null_mut()
+                            } else {
+                                pixel_rects.as_mut_ptr()
+                            },
+                            ..Default::default()
                         },
-                        ..Default::default()
-                    },
-                )
-                .ok()?;
+                    )
+                    .ok()?;
+            }
             self.buffers[self.buffer] = Some(scene.clone());
             self.buffer ^= 1;
-            screen.dcomp.Commit()
+            match &self.screen {
+                Some(screen) => screen.dcomp.Commit(),
+                None => Ok(()),
+            }
         }
     }
 
@@ -1360,6 +1362,14 @@ impl<L: Look> DeviceResources<L> {
                 };
                 Rect::new(left, y - size, width, line_height + 2.0 * size)
             }
+            Kind::Line { points, width, .. } => {
+                let (x, y) = *points.first()?;
+                let (left, top, right, bottom) = points.iter().fold((x, y, x, y), |b, p| {
+                    (b.0.min(p.0), b.1.min(p.1), b.2.max(p.0), b.3.max(p.1))
+                });
+                let half = width / 2.0;
+                Rect::new(left - half, top - half, right - left + width, bottom - top + width)
+            }
             Kind::PopClip => return None,
         })
     }
@@ -1463,6 +1473,48 @@ impl<L: Look> DeviceResources<L> {
                         &self.brush,
                         D2D1_DRAW_TEXT_OPTIONS_NONE,
                     );
+                }
+                Kind::Line {
+                    points,
+                    width,
+                    color: c,
+                    dash,
+                } => {
+                    if points.len() < 2 || width.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+                        return Ok(());
+                    }
+                    let points: Vec<Vector2> = points
+                        .iter()
+                        .map(|p| Vector2 {
+                            X: margin + p.0,
+                            Y: place(p.1, top),
+                        })
+                        .collect();
+                    let geometry = self.d2d.CreatePathGeometry()?;
+                    let sink = geometry.Open()?;
+                    sink.BeginFigure(points[0], D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddLines(&points[1..]);
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    sink.Close()?;
+                    // Direct2D counts dashes in line widths, and fails the frame on a pattern that SVG ignores.
+                    let dashes = dash
+                        .filter(|&(on, off)| on >= 0.0 && off >= 0.0 && on + off > 0.0)
+                        .map(|(on, off)| [on / width, off / width]);
+                    let stroke = self.d2d.CreateStrokeStyle(
+                        &D2D1_STROKE_STYLE_PROPERTIES1 {
+                            lineJoin: D2D1_LINE_JOIN_ROUND,
+                            miterLimit: 10.0,
+                            dashStyle: if dashes.is_some() {
+                                D2D1_DASH_STYLE_CUSTOM
+                            } else {
+                                D2D1_DASH_STYLE_SOLID
+                            },
+                            ..Default::default()
+                        },
+                        dashes.as_ref().map(|d| d.as_slice()),
+                    )?;
+                    self.brush.SetColor(&color(*c));
+                    self.dc.DrawGeometry(&geometry, &self.brush, *width, &stroke);
                 }
                 Kind::Image {
                     image,
