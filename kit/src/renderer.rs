@@ -5,7 +5,7 @@
 //! at the fixed bottom edge, and the window's shadow, 1-DIP outline and configured corners around it.
 //! All coordinates are DIPs; the device context carries the DPI.
 
-use crate::scene::{Align, Color, Face, Kind, Look, Rect, Scene, TextMeasure};
+use crate::scene::{Align, Color, Face, Kind, Look, Rect, Scene, TextMeasure, TextStyle};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem::ManuallyDrop;
@@ -155,6 +155,7 @@ struct TextLayout {
     font: FontKey,
     size: f32,
     weight: u16,
+    style: TextStyle,
     layout: IDWriteTextLayout,
     width: f32,
 }
@@ -303,16 +304,20 @@ impl Fonts {
 
     /// A one-line layout and its width. `None` when there is nothing to draw: empty text, or a size of
     /// zero (the widget shrinks elements to nothing that way).
-    fn layout(&self, text: &str, font: Face, size: f32, weight: u16) -> Result<Option<(IDWriteTextLayout, f32)>> {
+    fn layout(
+        &self,
+        text: &str,
+        font: Face,
+        size: f32,
+        weight: u16,
+        style: TextStyle,
+    ) -> Result<Option<(IDWriteTextLayout, f32)>> {
         if text.is_empty() || size.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
             return Ok(None);
         }
-        if let Some(cached) = self
-            .layouts
-            .borrow()
-            .iter()
-            .find(|c| c.text == text && c.font == Self::key(font) && c.size == size && c.weight == weight)
-        {
+        if let Some(cached) = self.layouts.borrow().iter().find(|c| {
+            c.text == text && c.font == Self::key(font) && c.size == size && c.weight == weight && c.style == style
+        }) {
             return Ok(Some((cached.layout.clone(), cached.width)));
         }
         let utf16: Vec<u16> = text.encode_utf16().collect();
@@ -327,6 +332,17 @@ impl Fonts {
             layout.SetFontSize(size, all)?;
             layout.SetFontWeight(DWRITE_FONT_WEIGHT(face_weight.clamp(1, 999) as i32), all)?;
             layout.SetTypography(&self.features, all)?;
+            if style.spacing != 0.0 {
+                layout
+                    .cast::<IDWriteTextLayout1>()?
+                    .SetCharacterSpacing(0.0, style.spacing, 0.0, all)?;
+            }
+            if style.underline {
+                layout.SetUnderline(true, all)?;
+            }
+            if style.strike {
+                layout.SetStrikethrough(true, all)?;
+            }
             let mut metrics = DWRITE_TEXT_METRICS::default();
             layout.GetMetrics(&mut metrics)?;
             let width = metrics.widthIncludingTrailingWhitespace;
@@ -340,6 +356,7 @@ impl Fonts {
                 font: Self::key(font),
                 size,
                 weight,
+                style,
                 layout: layout.clone(),
                 width,
             });
@@ -351,10 +368,17 @@ impl Fonts {
 impl TextMeasure for Fonts {
     fn width(&self, text: &str, font: Face, size: f32, weight: u16) -> f32 {
         // The trait has no error path: text that cannot be laid out measures as empty.
-        self.layout(text, font, size, weight)
+        self.layout(text, font, size, weight, TextStyle::default())
             .ok()
             .flatten()
             .map_or(0.0, |(_, width)| width)
+    }
+}
+
+fn style_of<L: Look>(kind: &Kind<L>) -> TextStyle {
+    match kind {
+        Kind::Styled { style, .. } => *style,
+        _ => TextStyle::default(),
     }
 }
 
@@ -504,16 +528,12 @@ struct DeviceResources<L: Look> {
     plain: bool,
     /// Pixel size of the swap chain.
     size: (i32, i32),
-    swap: IDXGISwapChain1,
-    /// Signalled when the swap chain can take a new frame (maximum frame latency 1).
-    frame_wait: FrameWait,
+    /// What shows the target in a window; `None` when the target is a bitmap of its own.
+    screen: Option<Screen>,
     dc: ID2D1DeviceContext,
     /// Pixels per DIP of the target.
     scale: f32,
     target: Option<ID2D1Bitmap1>,
-    dcomp: IDCompositionDevice,
-    _composition_target: IDCompositionTarget,
-    _visual: IDCompositionVisual,
     d2d: ID2D1Factory1,
     brush: ID2D1SolidColorBrush,
     /// None in a plain window, which has none.
@@ -530,6 +550,57 @@ struct DeviceResources<L: Look> {
     icons: HashMap<L::Icon, ID2D1PathGeometry1>,
     /// Each bitmap with the pixel width it was decoded for.
     images: HashMap<L::Image, (ID2D1Bitmap1, u32)>,
+}
+
+struct Screen {
+    swap: IDXGISwapChain1,
+    /// Signalled when the swap chain can take a new frame (maximum frame latency 1).
+    frame_wait: FrameWait,
+    dcomp: IDCompositionDevice,
+    _composition_target: IDCompositionTarget,
+    _visual: IDCompositionVisual,
+}
+
+impl Screen {
+    fn new(hwnd: HWND, dxgi: &IDXGIDevice, (width, height): (i32, i32)) -> Result<Self> {
+        // SAFETY: swap-chain and composition setup; every pointer passed is a live local and `hwnd` is the
+        // caller's live window.
+        unsafe {
+            let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: width as u32,
+                Height: height as u32,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
+                ..Default::default()
+            };
+            let swap = factory.CreateSwapChainForComposition(dxgi, &desc, None)?;
+            let swap2: IDXGISwapChain2 = swap.cast()?;
+            swap2.SetMaximumFrameLatency(1)?;
+            let frame_wait = FrameWait(swap2.GetFrameLatencyWaitableObject());
+            if frame_wait.0.is_invalid() {
+                return Err(Error::from_thread());
+            }
+
+            let dcomp: IDCompositionDevice = DCompositionCreateDevice(dxgi)?;
+            let composition_target = dcomp.CreateTargetForHwnd(hwnd, true)?;
+            let visual = dcomp.CreateVisual()?;
+            visual.SetContent(&swap)?;
+            composition_target.SetRoot(&visual)?;
+            Ok(Self {
+                swap,
+                frame_wait,
+                dcomp,
+                _composition_target: composition_target,
+                _visual: visual,
+            })
+        }
+    }
 }
 
 struct FrameWait(HANDLE);
@@ -622,14 +693,15 @@ impl<L: Look> Renderer<L> {
                 if r.scale != dpi / 96.0 || r.size != (w, h) {
                     r.dc.SetTarget(None::<&ID2D1Image>);
                     r.target = None;
-                    r.swap.ResizeBuffers(
+                    let swap = r.screen.as_ref().ok_or(Error::from(E_POINTER))?.swap.clone();
+                    swap.ResizeBuffers(
                         0,
                         w as u32,
                         h as u32,
                         DXGI_FORMAT_UNKNOWN,
                         DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
                     )?;
-                    let surface: IDXGISurface = r.swap.GetBuffer(0)?;
+                    let surface: IDXGISurface = swap.GetBuffer(0)?;
                     let target = r.dc.CreateBitmapFromDxgiSurface(
                         &surface,
                         Some(&D2D1_BITMAP_PROPERTIES1 {
@@ -682,6 +754,7 @@ impl<L: Look> Renderer<L> {
         unsafe {
             self.resources
                 .as_ref()
+                .and_then(|r| r.screen.as_ref())
                 .ok_or(Error::from(E_POINTER))?
                 .swap
                 .GetLastPresentCount()
@@ -717,12 +790,29 @@ impl<L: Look> DeviceResources<L> {
     /// Sets up drawing for `hwnd`, which must have `WS_EX_NOREDIRECTIONBITMAP`. The scale comes from the
     /// window's DPI and the swap chain is `window_size(scale)` pixels; the caller gives the window that size.
     fn new(hwnd: HWND, fonts: Fonts, config: Config, plain: bool) -> Result<Self> {
-        // SAFETY: device, swap-chain and composition setup; every pointer passed is a live local and
-        // `hwnd` is the caller's live window.
-        unsafe {
-            let dpi = GetDpiForWindow(hwnd) as f32;
-            let (width, height) = pixel_size(hwnd, config, plain, dpi / 96.0);
+        // SAFETY: read-only query on the caller's live window.
+        let scale = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0;
+        Self::build(
+            Some(hwnd),
+            fonts,
+            config,
+            plain,
+            pixel_size(hwnd, config, plain, scale),
+            scale,
+        )
+    }
 
+    fn build(
+        hwnd: Option<HWND>,
+        fonts: Fonts,
+        config: Config,
+        plain: bool,
+        (width, height): (i32, i32),
+        scale: f32,
+    ) -> Result<Self> {
+        // SAFETY: device setup; every pointer passed is a live local.
+        unsafe {
+            let dpi = scale * 96.0;
             // WARP only: a hardware device costs about 50 MB more private memory (the display driver).
             let mut d3d = None;
             D3D11CreateDevice(
@@ -737,38 +827,17 @@ impl<L: Look> DeviceResources<L> {
                 None,
             )?;
             let dxgi: IDXGIDevice = d3d.ok_or(Error::from(E_POINTER))?.cast()?;
-            let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: width as u32,
-                Height: height as u32,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-                Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
-                ..Default::default()
-            };
-            let swap = factory.CreateSwapChainForComposition(&dxgi, &desc, None)?;
-            let swap2: IDXGISwapChain2 = swap.cast()?;
-            swap2.SetMaximumFrameLatency(1)?;
-            let frame_wait = FrameWait(swap2.GetFrameLatencyWaitableObject());
-            if frame_wait.0.is_invalid() {
-                return Err(Error::from_thread());
-            }
-
-            let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
-            let composition_target = dcomp.CreateTargetForHwnd(hwnd, true)?;
-            let visual = dcomp.CreateVisual()?;
-            visual.SetContent(&swap)?;
-            composition_target.SetRoot(&visual)?;
+            let screen = hwnd.map(|hwnd| Screen::new(hwnd, &dxgi, (width, height))).transpose()?;
 
             let d2d: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let dc = d2d
                 .CreateDevice(&dxgi)?
                 .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
-            let surface: IDXGISurface = swap.GetBuffer(0)?;
+            let options = if screen.is_some() {
+                D2D1_BITMAP_OPTIONS_CANNOT_DRAW
+            } else {
+                D2D1_BITMAP_OPTIONS_NONE
+            };
             let props = D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -776,20 +845,31 @@ impl<L: Look> DeviceResources<L> {
                 },
                 dpiX: dpi,
                 dpiY: dpi,
-                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | options,
                 ..Default::default()
             };
-            let target = dc.CreateBitmapFromDxgiSurface(&surface, Some(&props))?;
+            let target = match &screen {
+                Some(screen) => {
+                    let surface: IDXGISurface = screen.swap.GetBuffer(0)?;
+                    dc.CreateBitmapFromDxgiSurface(&surface, Some(&props))?
+                }
+                None => {
+                    let size = D2D_SIZE_U {
+                        width: width as u32,
+                        height: height as u32,
+                    };
+                    dc.CreateBitmap(size, None, 0, &props)?
+                }
+            };
             dc.SetTarget(&target);
             dc.SetDpi(dpi, dpi);
 
             // System ClearType, with the parameters GDI and Explorer use on the window's monitor.
             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
-            dc.SetTextRenderingParams(
-                &fonts
-                    .dw
-                    .CreateMonitorRenderingParams(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST))?,
-            );
+            if let Some(hwnd) = hwnd {
+                let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                dc.SetTextRenderingParams(&fonts.dw.CreateMonitorRenderingParams(monitor)?);
+            }
 
             let brush = dc.CreateSolidColorBrush(&CLEAR, None)?;
             let round_stroke = d2d.CreateStrokeStyle(
@@ -815,14 +895,10 @@ impl<L: Look> DeviceResources<L> {
                 config,
                 plain,
                 size: (width, height),
-                swap,
-                frame_wait,
+                screen,
                 dc,
-                scale: dpi / 96.0,
+                scale,
                 target: Some(target),
-                dcomp,
-                _composition_target: composition_target,
-                _visual: visual,
                 d2d,
                 brush,
                 shadow: None,
@@ -954,10 +1030,12 @@ impl<L: Look> DeviceResources<L> {
     /// Blocks until the swap chain can take the next frame. Call once per presented frame, before
     /// sampling the clock for an animation frame, so the frame shows the time it is presented at.
     pub fn wait_frame(&self) {
-        // SAFETY: waits on the swap chain's own handle, which lives as long as `self`.
-        unsafe {
-            // APC completion is not a frame slot.
-            WaitForSingleObjectEx(self.frame_wait.0, 1000, false);
+        if let Some(screen) = &self.screen {
+            // SAFETY: waits on the swap chain's own handle, which lives as long as `self`.
+            unsafe {
+                // APC completion is not a frame slot.
+                WaitForSingleObjectEx(screen.frame_wait.0, 1000, false);
+            }
         }
     }
 
@@ -1118,24 +1196,30 @@ impl<L: Look> DeviceResources<L> {
                 }
             }
             self.dc.EndDraw(None, None)?;
-            self.swap
-                .Present1(
-                    1,
-                    DXGI_PRESENT(0),
-                    &DXGI_PRESENT_PARAMETERS {
-                        DirtyRectsCount: pixel_rects.len() as u32,
-                        pDirtyRects: if pixel_rects.is_empty() {
-                            std::ptr::null_mut()
-                        } else {
-                            pixel_rects.as_mut_ptr()
+            if let Some(screen) = &self.screen {
+                screen
+                    .swap
+                    .Present1(
+                        1,
+                        DXGI_PRESENT(0),
+                        &DXGI_PRESENT_PARAMETERS {
+                            DirtyRectsCount: pixel_rects.len() as u32,
+                            pDirtyRects: if pixel_rects.is_empty() {
+                                std::ptr::null_mut()
+                            } else {
+                                pixel_rects.as_mut_ptr()
+                            },
+                            ..Default::default()
                         },
-                        ..Default::default()
-                    },
-                )
-                .ok()?;
+                    )
+                    .ok()?;
+            }
             self.buffers[self.buffer] = Some(scene.clone());
             self.buffer ^= 1;
-            self.dcomp.Commit()
+            match &self.screen {
+                Some(screen) => screen.dcomp.Commit(),
+                None => Ok(()),
+            }
         }
     }
 
@@ -1294,14 +1378,34 @@ impl<L: Look> DeviceResources<L> {
                 weight,
                 line_height,
                 ..
+            }
+            | Kind::Styled {
+                text,
+                x,
+                y,
+                align,
+                font,
+                size,
+                weight,
+                line_height,
+                ..
             } => {
-                let width = self.fonts.width(text, L::face(*font), *size, *weight);
+                let layout = self.fonts.layout(text, L::face(*font), *size, *weight, style_of(kind));
+                let width = layout.ok().flatten().map_or(0.0, |(_, width)| width);
                 let left = match align {
                     Align::Left => *x,
                     Align::Center => x - width / 2.0,
                     Align::Right => x - width,
                 };
                 Rect::new(left, y - size, width, line_height + 2.0 * size)
+            }
+            Kind::Line { points, width, .. } => {
+                let (x, y) = *points.first()?;
+                let (left, top, right, bottom) = points.iter().fold((x, y, x, y), |b, p| {
+                    (b.0.min(p.0), b.1.min(p.1), b.2.max(p.0), b.3.max(p.1))
+                });
+                let half = width / 2.0;
+                Rect::new(left - half, top - half, right - left + width, bottom - top + width)
             }
             Kind::PopClip => return None,
         })
@@ -1378,8 +1482,21 @@ impl<L: Look> DeviceResources<L> {
                     weight,
                     line_height,
                     color: c,
+                }
+                | Kind::Styled {
+                    text,
+                    x,
+                    y,
+                    align,
+                    font,
+                    size,
+                    weight,
+                    line_height,
+                    color: c,
+                    ..
                 } => {
-                    let Some((layout, width)) = self.fonts.layout(text, L::face(*font), *size, *weight)? else {
+                    let style = style_of(kind);
+                    let Some((layout, width)) = self.fonts.layout(text, L::face(*font), *size, *weight, style)? else {
                         return Ok(());
                     };
                     // A second font in the line can make the layout's own line taller, so the layout is
@@ -1406,6 +1523,48 @@ impl<L: Look> DeviceResources<L> {
                         &self.brush,
                         D2D1_DRAW_TEXT_OPTIONS_NONE,
                     );
+                }
+                Kind::Line {
+                    points,
+                    width,
+                    color: c,
+                    dash,
+                } => {
+                    if points.len() < 2 || width.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+                        return Ok(());
+                    }
+                    let points: Vec<Vector2> = points
+                        .iter()
+                        .map(|p| Vector2 {
+                            X: margin + p.0,
+                            Y: place(p.1, top),
+                        })
+                        .collect();
+                    let geometry = self.d2d.CreatePathGeometry()?;
+                    let sink = geometry.Open()?;
+                    sink.BeginFigure(points[0], D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddLines(&points[1..]);
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    sink.Close()?;
+                    // Direct2D counts dashes in line widths, and fails the frame on a pattern that SVG ignores.
+                    let dashes = dash
+                        .filter(|&(on, off)| on >= 0.0 && off >= 0.0 && on + off > 0.0)
+                        .map(|(on, off)| [on / width, off / width]);
+                    let stroke = self.d2d.CreateStrokeStyle(
+                        &D2D1_STROKE_STYLE_PROPERTIES1 {
+                            lineJoin: D2D1_LINE_JOIN_ROUND,
+                            miterLimit: 10.0,
+                            dashStyle: if dashes.is_some() {
+                                D2D1_DASH_STYLE_CUSTOM
+                            } else {
+                                D2D1_DASH_STYLE_SOLID
+                            },
+                            ..Default::default()
+                        },
+                        dashes.as_ref().map(|d| d.as_slice()),
+                    )?;
+                    self.brush.SetColor(&color(*c));
+                    self.dc.DrawGeometry(&geometry, &self.brush, *width, &stroke);
                 }
                 Kind::Image {
                     image,
@@ -1517,6 +1676,32 @@ impl<L: Look> DeviceResources<L> {
         }
     }
 
+    /// The target's width, its height and its rows of premultiplied BGRA.
+    fn read(&self) -> Result<(u32, u32, Vec<u8>)> {
+        // SAFETY: a CPU-readable copy of our own target; rows are copied before Unmap releases the mapping.
+        unsafe {
+            let target = self.target.as_ref().ok_or(Error::from(E_POINTER))?;
+            let size = target.GetPixelSize();
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: target.GetPixelFormat(),
+                dpiX: self.scale * 96.0,
+                dpiY: self.scale * 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                ..Default::default()
+            };
+            let copy = self.dc.CreateBitmap(size, None, 0, &props)?;
+            copy.CopyFromBitmap(None, target, None)?;
+            let mapped = copy.Map(D2D1_MAP_OPTIONS_READ)?;
+            let mut rows = Vec::new();
+            for row in 0..size.height {
+                let start = mapped.bits.add((row * mapped.pitch) as usize);
+                rows.extend_from_slice(std::slice::from_raw_parts(start, size.width as usize * 4));
+            }
+            copy.Unmap()?;
+            Ok((size.width, size.height, rows))
+        }
+    }
+
     fn icon(&mut self, icon: L::Icon) -> Result<ID2D1PathGeometry1> {
         if let Some(geometry) = self.icons.get(&icon) {
             return Ok(geometry.clone());
@@ -1571,6 +1756,27 @@ impl<L: Look> DeviceResources<L> {
         self.images.insert(image, (bitmap.clone(), cached_width));
         Ok(bitmap)
     }
+}
+
+/// Draws `scene` as a plain window would, into a bitmap of its own. Returns what `DeviceResources::read` does.
+pub(crate) fn draw_offscreen<L: Look>(
+    scene: &Scene<L>,
+    width: f32,
+    scale: f32,
+    cleartype: bool,
+) -> Result<(u32, u32, Vec<u8>)> {
+    let config = Config {
+        width: 0.0,
+        height: 0.0,
+        head: 0.0,
+        radius: 0.0,
+    };
+    let size = [width, scene.height].map(|v| ((v * scale).ceil() as i32).max(1));
+    let fonts = Fonts::new(L::font_files())?;
+    let mut r = DeviceResources::<L>::build(None, fonts, config, true, size.into(), scale)?;
+    r.set_translucent(!cleartype);
+    r.render(scene)?;
+    r.read()
 }
 
 #[cfg(test)]

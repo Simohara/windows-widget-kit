@@ -3,6 +3,7 @@
 pub mod motion;
 pub mod platform;
 pub mod scene;
+pub mod scroll;
 
 #[cfg(test)]
 macro_rules! renderer_tests {
@@ -17,5 +18,7 @@ macro_rules! shell_tests {
         include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/shell_tests.rs"));
     };
 }
+pub mod offscreen;
 pub mod shell;
+pub mod text;
 pub mod window;
