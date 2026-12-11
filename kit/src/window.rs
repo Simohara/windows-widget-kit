@@ -14,7 +14,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    GetCapture, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
@@ -58,6 +58,9 @@ pub enum Op {
     Panel(f32, f32),
     /// Back to the ordinary window, with this client size, moved so that all of it is on the screen.
     Framed(f32, f32),
+    /// Over a panel's drag area the mouse goes through to the window below, so a panel stays where it is; what is not
+    /// drag area still answers. Also keeps the panel above windows that come to stay on top later. `Framed` ends it.
+    Through(bool),
     Quit,
 }
 
@@ -99,6 +102,12 @@ const WM_WAKE: u32 = WM_APP + 1;
 const TIMER_MODAL: usize = 1;
 /// Memory is given back once nothing has moved for a while.
 const TIMER_TRIM: usize = 2;
+/// Whether the pointer is over something that answers, while the mouse goes through the rest: nothing tells a window
+/// that does not get the mouse.
+const TIMER_THROUGH: usize = 3;
+const TIMER_TOP: usize = 4;
+/// Other processes' windows get the mouse only with both.
+const THROUGH: u32 = WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0;
 const FRAMED: WINDOW_STYLE = WS_OVERLAPPEDWINDOW;
 const PANEL: WINDOW_STYLE = WINDOW_STYLE(WS_POPUP.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
 
@@ -231,6 +240,32 @@ fn outer(hwnd: HWND, style: WINDOW_STYLE, (width, height): (f32, f32)) -> (i32, 
     }
 }
 
+/// Lets the mouse through, unless the pointer is over something that answers or holds it.
+fn pass<A: App>(hwnd: HWND, through: bool) {
+    // SAFETY: queries with local out-parameters, and the styles of our own window.
+    unsafe {
+        let mut p = POINT::default();
+        let mut r = RECT::default();
+        let _ = GetCursorPos(&mut p);
+        let _ = ScreenToClient(hwnd, &mut p);
+        let _ = GetClientRect(hwnd, &mut r);
+        let answers = PtInRect(&r, p).as_bool()
+            && with::<A, _>(hwnd, |w| {
+                let scale = w.renderer.scale();
+                !w.app.is_drag_area(p.x as f32 / scale, p.y as f32 / scale)
+            }) != Some(false);
+        let old = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let new = if through && !answers && GetCapture() != hwnd {
+            old | THROUGH
+        } else {
+            old & !THROUGH
+        };
+        if new != old {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new as isize);
+        }
+    }
+}
+
 fn run_ops<A: App>(hwnd: HWND, ops: Vec<Op>) {
     for op in ops {
         // SAFETY: changes to our own window while no state is borrowed: the messages they send come back here.
@@ -256,6 +291,9 @@ fn run_ops<A: App>(hwnd: HWND, ops: Vec<Op>) {
                 }
                 Op::Panel(width, height) | Op::Framed(width, height) => {
                     let panel = matches!(op, Op::Panel(..));
+                    if !panel {
+                        run_ops::<A>(hwnd, vec![Op::Through(false)]);
+                    }
                     if IsZoomed(hwnd).as_bool() {
                         let _ = ShowWindow(hwnd, SW_RESTORE);
                         let _ = GetWindowRect(hwnd, &mut at);
@@ -278,6 +316,16 @@ fn run_ops<A: App>(hwnd: HWND, ops: Vec<Op>) {
                     );
                     let flags = SWP_FRAMECHANGED | SWP_NOACTIVATE;
                     let _ = SetWindowPos(hwnd, Some(above), x, y, width, height, flags);
+                }
+                Op::Through(on) => {
+                    if on {
+                        SetTimer(Some(hwnd), TIMER_THROUGH, 50, None);
+                        SetTimer(Some(hwnd), TIMER_TOP, 1000, None);
+                    } else {
+                        let _ = KillTimer(Some(hwnd), TIMER_THROUGH);
+                        let _ = KillTimer(Some(hwnd), TIMER_TOP);
+                    }
+                    pass::<A>(hwnd, on);
                 }
                 Op::Quit => {
                     let _ = DestroyWindow(hwnd);
@@ -356,6 +404,11 @@ extern "system" fn wndproc<A: App>(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             WM_TIMER if wp.0 == TIMER_TRIM => {
                 let _ = KillTimer(Some(hwnd), TIMER_TRIM);
                 with::<A, _>(hwnd, |w| w.renderer.trim());
+            }
+            WM_TIMER if wp.0 == TIMER_THROUGH => pass::<A>(hwnd, true),
+            WM_TIMER if wp.0 == TIMER_TOP => {
+                let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
             }
             WM_DPICHANGED => {
                 if let Some(r) = (lp.0 as *const RECT).as_ref() {
@@ -613,6 +666,61 @@ mod tests {
         let sizes = Rc::<RefCell<_>>::default();
         run(config, |_| Asks(ops, sizes.clone()))?;
         assert_eq!(*sizes.borrow(), [(300, 320), (120, 60), (400, 240), (400, 100)]);
+        Ok(())
+    }
+
+    /// Asks for one thing per frame and writes down whether the mouse went through the window before it.
+    struct Passes(Vec<Op>, Rc<RefCell<Vec<bool>>>);
+    impl App for Passes {
+        type Look = Plain;
+        fn tick(&mut self, _: f64, _: (f32, f32), _: f32) {
+            // SAFETY: reads the styles of this test's own window.
+            let style = unsafe {
+                // one more frame comes after the window is closed
+                let Ok(hwnd) = FindWindowW(w!("KitThroughTest"), None) else {
+                    return;
+                };
+                GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32
+            };
+            self.1.borrow_mut().push(style & THROUGH == THROUGH);
+        }
+        fn scene(&self) -> Scene<Plain> {
+            Scene {
+                height: 0.0,
+                items: Vec::new(),
+            }
+        }
+        fn animating(&self) -> bool {
+            true
+        }
+        fn take_ops(&mut self) -> Vec<Op> {
+            self.0.pop().into_iter().collect()
+        }
+    }
+
+    #[test]
+    fn the_mouse_goes_through_a_panel_until_it_has_its_frame_back() -> Result<()> {
+        let config = Config {
+            title: "",
+            class: "KitThroughTest",
+            size: (300.0, 200.0),
+            min: (250.0, 100.0),
+            icon: None,
+        };
+        let mut ops = vec![
+            Op::Panel(120.0, 60.0),
+            Op::Through(true),
+            Op::Framed(300.0, 200.0),
+            Op::Through(true),
+            Op::Through(false),
+            Op::Quit,
+        ];
+        ops.reverse();
+        let seen = Rc::<RefCell<_>>::default();
+        run(config, |_| Passes(ops, seen.clone()))?;
+        let mut seen = seen.borrow().clone();
+        seen.dedup();
+        assert_eq!(seen, [false, true, false, true, false]);
         Ok(())
     }
 }
