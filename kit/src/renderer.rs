@@ -516,6 +516,9 @@ pub struct Renderer<L: Look> {
     /// See `Renderer::plain`.
     plain: bool,
     translucent: bool,
+    ui_scale: f32,
+    overlay_opacity: f32,
+    overlay_scale: f32,
     fonts: Fonts,
     resources: Option<DeviceResources<L>>,
     scale: f32,
@@ -550,6 +553,8 @@ struct DeviceResources<L: Look> {
     icons: HashMap<L::Icon, ID2D1PathGeometry1>,
     /// Each bitmap with the pixel width it was decoded for.
     images: HashMap<L::Image, (ID2D1Bitmap1, u32)>,
+    overlay_opacity: f32,
+    overlay_scale: f32,
 }
 
 struct Screen {
@@ -644,13 +649,16 @@ impl<L: Look> Renderer<L> {
 
     fn with(hwnd: HWND, config: Config, plain: bool) -> Result<Self> {
         let fonts = Fonts::new(L::font_files())?;
-        let resources = DeviceResources::new(hwnd, fonts.clone(), config, plain)?;
+        let resources = DeviceResources::new(hwnd, fonts.clone(), config, plain, 1.0)?;
         // SAFETY: queries on the caller's live window.
         let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
         Ok(Self {
             config,
             plain,
             translucent: false,
+            ui_scale: 1.0,
+            overlay_opacity: 1.0,
+            overlay_scale: 1.0,
             scale: resources.scale,
             fonts,
             resources: Some(resources),
@@ -660,6 +668,25 @@ impl<L: Look> Renderer<L> {
 
     pub fn scale(&self) -> f32 {
         self.scale
+    }
+
+    pub fn ui_scale(&self) -> f32 {
+        self.ui_scale
+    }
+
+    pub fn set_ui_scale(&mut self, scale: f32) {
+        if scale.is_finite() && scale > 0.0 {
+            self.ui_scale = scale;
+        }
+    }
+
+    pub fn set_overlay_fx(&mut self, opacity: f32, scale: f32) {
+        self.overlay_opacity = opacity.clamp(0.0, 1.0);
+        self.overlay_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+        if let Some(r) = &mut self.resources {
+            r.overlay_opacity = self.overlay_opacity;
+            r.overlay_scale = self.overlay_scale;
+        }
     }
 
     pub fn measure(&self) -> Box<dyn TextMeasure> {
@@ -680,14 +707,16 @@ impl<L: Look> Renderer<L> {
     pub fn prepare(&mut self, hwnd: HWND, refresh_text: bool) -> Result<bool> {
         let result = (|| {
             if self.resources.is_none() {
-                let mut resources = DeviceResources::new(hwnd, self.fonts.clone(), self.config, self.plain)?;
+                let mut resources = DeviceResources::new(hwnd, self.fonts.clone(), self.config, self.plain, self.ui_scale)?;
                 resources.set_translucent(self.translucent);
+                resources.overlay_opacity = self.overlay_opacity;
+                resources.overlay_scale = self.overlay_scale;
                 self.resources = Some(resources);
             }
             let r = self.resources.as_mut().ok_or(Error::from(E_POINTER))?;
             // SAFETY: queries and resource updates on the caller's window and our live COM objects.
             unsafe {
-                let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+                let dpi = GetDpiForWindow(hwnd).max(96) as f32 * self.ui_scale;
                 let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
                 let (w, h) = pixel_size(hwnd, self.config, self.plain, dpi / 96.0);
                 if r.scale != dpi / 96.0 || r.size != (w, h) {
@@ -789,9 +818,9 @@ impl<L: Look> Renderer<L> {
 impl<L: Look> DeviceResources<L> {
     /// Sets up drawing for `hwnd`, which must have `WS_EX_NOREDIRECTIONBITMAP`. The scale comes from the
     /// window's DPI and the swap chain is `window_size(scale)` pixels; the caller gives the window that size.
-    fn new(hwnd: HWND, fonts: Fonts, config: Config, plain: bool) -> Result<Self> {
+    fn new(hwnd: HWND, fonts: Fonts, config: Config, plain: bool, ui_scale: f32) -> Result<Self> {
         // SAFETY: read-only query on the caller's live window.
-        let scale = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0;
+        let scale = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 * ui_scale / 96.0;
         Self::build(
             Some(hwnd),
             fonts,
@@ -910,6 +939,8 @@ impl<L: Look> DeviceResources<L> {
                 fonts,
                 icons: HashMap::new(),
                 images: HashMap::new(),
+                overlay_opacity: 1.0,
+                overlay_scale: 1.0,
             };
             resources.resized((width, height));
             if !plain {
@@ -1049,7 +1080,8 @@ impl<L: Look> DeviceResources<L> {
             right: margin + self.config.width,
             bottom: self.bottom(),
         };
-        let dirty = self.damage(scene);
+        let overlay_fx = self.overlay_opacity < 0.999 || (self.overlay_scale - 1.0).abs() > 0.0001;
+        let dirty = if overlay_fx { None } else { self.damage(scene) };
         // shortcut: an identical forced redraw uses DXGI's full-frame fallback; skip it if these become frequent.
         let mut pixel_rects: Vec<RECT> = dirty
             .as_ref()
@@ -1099,6 +1131,34 @@ impl<L: Look> DeviceResources<L> {
                 self.dc.Clear(Some(&CLEAR));
                 // The items go first, inside a plain rectangular clip: text keeps its ClearType there at no cost,
                 // where a rounded clip would put the whole window through a layer.
+                let scaled = (self.overlay_scale - 1.0).abs() > 0.0001;
+                if scaled {
+                    let s = self.overlay_scale;
+                    let cx = frame.left + self.config.width / 2.0;
+                    let cy = frame.top + scene.height / 2.0;
+                    self.dc.SetTransform(&Matrix3x2 {
+                        M11: s,
+                        M22: s,
+                        M31: cx * (1.0 - s),
+                        M32: cy * (1.0 - s),
+                        ..Default::default()
+                    });
+                }
+                let faded = self.overlay_opacity < 0.999;
+                if faded {
+                    let mut layer = D2D1_LAYER_PARAMETERS1 {
+                        contentBounds: frame,
+                        geometricMask: ManuallyDrop::new(None),
+                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        maskTransform: Matrix3x2::identity(),
+                        opacity: self.overlay_opacity,
+                        opacityBrush: ManuallyDrop::new(None),
+                        layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                    };
+                    self.dc.PushLayer(&layer, None);
+                    ManuallyDrop::drop(&mut layer.geometricMask);
+                    ManuallyDrop::drop(&mut layer.opacityBrush);
+                }
                 self.dc.PushAxisAlignedClip(&frame, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 let mut clips = Vec::new();
                 for (item, bound) in scene.items.iter().zip(&bounds) {
@@ -1121,6 +1181,12 @@ impl<L: Look> DeviceResources<L> {
                     self.pop_clip(layer); // the scene left a clip open
                 }
                 self.dc.PopAxisAlignedClip();
+                if faded {
+                    self.dc.PopLayer();
+                }
+                if scaled {
+                    self.dc.SetTransform(&Matrix3x2::identity());
+                }
                 // Then the window's own shape around them: what lies outside the rounded box is erased, which
                 // rounds the corners; the 1-DIP outline goes just outside the edge; the shadow goes underneath.
                 if let (Some(shape), Some(shadow)) = (&shape, &self.shadow) {
