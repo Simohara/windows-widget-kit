@@ -341,7 +341,7 @@ fn finish_overlay_collapse<A: App>(hwnd: HWND, to_mini: bool, restore_size: (f32
     if to_mini {
         run_ops::<A>(hwnd, vec![Op::Panel(restore_size.0, restore_size.1)]);
         if let Some(s) = saved {
-            // SAFETY: restoring mini-panel screen coordinates on our own window.
+            // SAFETY: restoring mini-panel screen coordinates and minimized state on our own window.
             unsafe {
                 let _ = SetWindowPos(
                     hwnd,
@@ -352,6 +352,9 @@ fn finish_overlay_collapse<A: App>(hwnd: HWND, to_mini: bool, restore_size: (f32
                     s.screen_rect.bottom - s.screen_rect.top,
                     SWP_NOACTIVATE,
                 );
+                if s.was_iconic {
+                    let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+                }
             }
             if s.was_through {
                 run_ops::<A>(hwnd, vec![Op::Through(true)]);
@@ -367,9 +370,16 @@ fn finish_overlay_collapse<A: App>(hwnd: HWND, to_mini: bool, restore_size: (f32
             } else {
                 SW_SHOWNOACTIVATE.0 as u32
             };
-            // SAFETY: restoring saved WINDOWPLACEMENT (workspace coords + min/max state) on our own window.
+            // SAFETY: restoring saved WINDOWPLACEMENT (workspace coords + min/max state) without activating the window.
             unsafe {
-                let _ = SetWindowPlacement(hwnd, &s.placement);
+                if s.was_maximized {
+                    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex | WS_EX_NOACTIVATE.0) as isize);
+                    let _ = SetWindowPlacement(hwnd, &s.placement);
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex & !WS_EX_NOACTIVATE.0) as isize);
+                } else {
+                    let _ = SetWindowPlacement(hwnd, &s.placement);
+                }
                 let _ = SetWindowPos(
                     hwnd,
                     Some(HWND_NOTOPMOST),
@@ -610,6 +620,10 @@ fn run_ops<A: App>(hwnd: HWND, ops: Vec<Op>) {
                     };
                     let _ = GetWindowPlacement(hwnd, &mut placement);
                     let was_maximized = IsZoomed(hwnd).as_bool() || placement.showCmd == SW_SHOWMAXIMIZED.0 as u32;
+                    if was_iconic || was_maximized {
+                        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                        let _ = GetWindowRect(hwnd, &mut at);
+                    }
                     let saved = already_saved.unwrap_or(SavedOverlay {
                         placement,
                         screen_rect: at,
@@ -617,10 +631,6 @@ fn run_ops<A: App>(hwnd: HWND, ops: Vec<Op>) {
                         was_maximized,
                         was_through,
                     });
-                    if was_iconic || was_maximized {
-                        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                        let _ = GetWindowRect(hwnd, &mut at);
-                    }
                     let (tw, th, work) = outer(hwnd, PANEL, (width, height), ui_scale);
                     let to_rect = clamp_rect(at.left, at.top, tw, th, work);
                     let visible = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE.0;

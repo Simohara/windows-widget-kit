@@ -1082,7 +1082,12 @@ impl<L: Look> DeviceResources<L> {
             bottom: self.bottom(),
         };
         let overlay_fx = self.overlay_opacity < 0.999 || (self.overlay_scale - 1.0).abs() > 0.0001;
-        let dirty = if overlay_fx { None } else { self.damage(scene) };
+        let dirty = if overlay_fx {
+            self.buffers = [None, None];
+            None
+        } else {
+            self.damage(scene)
+        };
         // shortcut: an identical forced redraw uses DXGI's full-frame fallback; skip it if these become frequent.
         let mut pixel_rects: Vec<RECT> = dirty
             .as_ref()
@@ -1281,7 +1286,9 @@ impl<L: Look> DeviceResources<L> {
                     )
                     .ok()?;
             }
-            self.buffers[self.buffer] = Some(scene.clone());
+            if !overlay_fx {
+                self.buffers[self.buffer] = Some(scene.clone());
+            }
             self.buffer ^= 1;
             match &self.screen {
                 Some(screen) => screen.dcomp.Commit(),
