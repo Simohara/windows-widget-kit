@@ -100,6 +100,10 @@ pub trait App {
     fn animating(&self) -> bool {
         false
     }
+    /// Seconds until the app wants a tick even while `animating()` is false (e.g. hover tooltip delay).
+    fn next_wake(&self) -> Option<f64> {
+        None
+    }
     fn woken(&mut self) {}
     fn pointer(&mut self, _kind: Pointer, _x: f32, _y: f32) {}
     /// `notches` of the wheel, positive away from the user.
@@ -138,6 +142,8 @@ const TIMER_TRIM: usize = 2;
 /// that does not get the mouse.
 const TIMER_THROUGH: usize = 3;
 const TIMER_TOP: usize = 4;
+/// Scheduled one-shot wakeup when `App::next_wake` asks for a future tick while idle.
+const TIMER_WAKE: usize = 5;
 /// Other processes' windows get the mouse only with both.
 const THROUGH: u32 = WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0;
 const OVERLAY_EX: u32 = WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0;
@@ -188,6 +194,7 @@ struct Window<A: App> {
     overlay_anim: Option<OverlayAnim>,
     saved_overlay: Option<SavedOverlay>,
     registered_hotkeys: Vec<i32>,
+    presented: bool,
     failed: Option<Error>,
 }
 
@@ -239,6 +246,10 @@ impl<A: App> Window<A> {
         }
         let scale = self.renderer.scale();
         let size = (width as f32 / scale, height as f32 / scale);
+        let pre_waited = self.presented && (self.app.animating() || self.overlay_anim.is_some());
+        if pre_waited {
+            self.renderer.wait_frame();
+        }
         self.app.tick(self.started.elapsed().as_secs_f64(), size, scale);
         let scene = self.app.scene();
         let ops = self.app.take_ops();
@@ -247,6 +258,7 @@ impl<A: App> Window<A> {
         }
         self.dirty = false;
         if self.shown.as_ref() == Some(&scene) {
+            self.presented = false;
             if self.app.animating() {
                 // SAFETY: waits for the compositor's next frame, instead of one of ours.
                 unsafe {
@@ -255,15 +267,18 @@ impl<A: App> Window<A> {
             }
             return Ok(ops);
         }
-        self.renderer.wait_frame();
+        if !pre_waited {
+            self.renderer.wait_frame();
+        }
         if self.renderer.render(&scene)? {
             self.shown = Some(scene);
+            self.presented = true;
         } else {
-            (self.shown, self.dirty) = (None, true);
+            (self.shown, self.dirty, self.presented) = (None, true, false);
         }
         // SAFETY: a timer on our own window; setting it again starts it anew.
         unsafe {
-            SetTimer(Some(hwnd), TIMER_TRIM, 1000, None);
+            SetTimer(Some(hwnd), TIMER_TRIM, 15_000, None);
         }
         Ok(ops)
     }
@@ -801,6 +816,10 @@ extern "system" fn wndproc<A: App>(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 let _ = KillTimer(Some(hwnd), TIMER_TRIM);
                 with::<A, _>(hwnd, |w| w.renderer.trim());
             }
+            WM_TIMER if wp.0 == TIMER_WAKE => {
+                let _ = KillTimer(Some(hwnd), TIMER_WAKE);
+                with::<A, _>(hwnd, |w| w.dirty = true);
+            }
             WM_TIMER if wp.0 == TIMER_THROUGH => pass::<A>(hwnd, true),
             WM_TIMER if wp.0 == TIMER_TOP => {
                 let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
@@ -983,6 +1002,7 @@ fn pump<A: App>(
         overlay_anim: None,
         saved_overlay: None,
         registered_hotkeys: Vec::new(),
+        presented: false,
         failed: None,
     }));
     // SAFETY: `run` owns the slot and clears this pointer before it goes.
@@ -998,6 +1018,17 @@ fn pump<A: App>(
         loop {
             let busy = client(hwnd).is_some()
                 && with::<A, _>(hwnd, |w| w.dirty || w.app.animating() || w.overlay_anim.is_some()).unwrap_or(false);
+            if !busy {
+                let wake = with::<A, _>(hwnd, |w| w.app.next_wake()).flatten();
+                if let Some(secs) = wake {
+                    let ms = (secs * 1000.0).ceil().clamp(16.0, 60_000.0) as u32;
+                    SetTimer(Some(hwnd), TIMER_WAKE, ms, None);
+                } else {
+                    let _ = KillTimer(Some(hwnd), TIMER_WAKE);
+                }
+            } else {
+                let _ = KillTimer(Some(hwnd), TIMER_WAKE);
+            }
             if !busy && GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
                 break;
             } else if !busy {

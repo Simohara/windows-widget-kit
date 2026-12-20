@@ -7,7 +7,9 @@
 
 use crate::scene::{Align, Color, Face, Kind, Look, Rect, Scene, TextMeasure, TextStyle};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::mem::ManuallyDrop;
 use std::rc::Rc;
 use windows::Win32::Foundation::*;
@@ -139,6 +141,10 @@ fn shadow_slices(top: f32, bottom: f32, scale: f32) -> [(f32, f32, f32, f32); 3]
 /// Cloning is cheap: the fields are reference-counted COM pointers.
 type FontKey = (&'static str, u16, Option<(usize, &'static str)>);
 
+const MAX_LAYOUTS: usize = 1024;
+const EVICT_LAYOUTS: usize = 256;
+const TRIM_LAYOUTS: usize = 256;
+
 #[derive(Clone)]
 pub struct Fonts {
     dw: IDWriteFactory5,
@@ -147,7 +153,75 @@ pub struct Fonts {
     faces: Rc<RefCell<HashMap<FontKey, IDWriteTextFormat>>>,
     features: IDWriteTypography,
     _loader: Rc<FontLoader>,
-    layouts: Rc<RefCell<VecDeque<TextLayout>>>,
+    layouts: Rc<RefCell<LayoutCache>>,
+}
+
+#[derive(Default)]
+struct LayoutCache {
+    buckets: HashMap<u64, Vec<TextLayout>>,
+    count: usize,
+    clock: u64,
+}
+
+impl LayoutCache {
+    fn hash_key(text: &str, font: FontKey, size: f32, weight: u16, style: TextStyle) -> u64 {
+        let mut h = DefaultHasher::new();
+        text.hash(&mut h);
+        font.0.hash(&mut h);
+        font.1.hash(&mut h);
+        font.2.hash(&mut h);
+        size.to_bits().hash(&mut h);
+        weight.hash(&mut h);
+        style.spacing.to_bits().hash(&mut h);
+        style.underline.hash(&mut h);
+        style.strike.hash(&mut h);
+        h.finish()
+    }
+
+    fn get(&mut self, hash: u64, text: &str, font: FontKey, size: f32, weight: u16, style: TextStyle) -> Option<(IDWriteTextLayout, f32, f32)> {
+        let bucket = self.buckets.get_mut(&hash)?;
+        let entry = bucket.iter_mut().find(|c| {
+            c.text == text && c.font == font && c.size == size && c.weight == weight && c.style == style
+        })?;
+        self.clock = self.clock.wrapping_add(1);
+        entry.stamp = self.clock;
+        Some((entry.layout.clone(), entry.width, entry.baseline))
+    }
+
+    fn insert(&mut self, hash: u64, entry: TextLayout) {
+        if self.count >= MAX_LAYOUTS {
+            self.trim_to(MAX_LAYOUTS - EVICT_LAYOUTS);
+        }
+        self.clock = self.clock.wrapping_add(1);
+        let mut entry = entry;
+        entry.stamp = self.clock;
+        self.buckets.entry(hash).or_default().push(entry);
+        self.count += 1;
+    }
+
+    fn trim_to(&mut self, keep: usize) {
+        if self.count <= keep {
+            return;
+        }
+        let mut stamps: Vec<u64> = self
+            .buckets
+            .values()
+            .flat_map(|b| b.iter().map(|e| e.stamp))
+            .collect();
+        let drop_n = stamps.len().saturating_sub(keep);
+        if drop_n == 0 {
+            return;
+        }
+        let (_, nth, _) = stamps.select_nth_unstable(drop_n);
+        let cutoff = *nth;
+        let mut remaining = 0usize;
+        self.buckets.retain(|_, bucket| {
+            bucket.retain(|e| e.stamp >= cutoff);
+            remaining += bucket.len();
+            !bucket.is_empty()
+        });
+        self.count = remaining;
+    }
 }
 
 struct TextLayout {
@@ -158,6 +232,8 @@ struct TextLayout {
     style: TextStyle,
     layout: IDWriteTextLayout,
     width: f32,
+    baseline: f32,
+    stamp: u64,
 }
 
 struct FontLoader(IDWriteFactory5, IDWriteInMemoryFontFileLoader);
@@ -302,8 +378,8 @@ impl Fonts {
         Ok((format, weight.min(face.max_weight)))
     }
 
-    /// A one-line layout and its width. `None` when there is nothing to draw: empty text, or a size of
-    /// zero (the widget shrinks elements to nothing that way).
+    /// A one-line layout, its width, and its line baseline. `None` when there is nothing to draw:
+    /// empty text, or a size of zero (the widget shrinks elements to nothing that way).
     fn layout(
         &self,
         text: &str,
@@ -311,14 +387,14 @@ impl Fonts {
         size: f32,
         weight: u16,
         style: TextStyle,
-    ) -> Result<Option<(IDWriteTextLayout, f32)>> {
+    ) -> Result<Option<(IDWriteTextLayout, f32, f32)>> {
         if text.is_empty() || size.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
             return Ok(None);
         }
-        if let Some(cached) = self.layouts.borrow().iter().find(|c| {
-            c.text == text && c.font == Self::key(font) && c.size == size && c.weight == weight && c.style == style
-        }) {
-            return Ok(Some((cached.layout.clone(), cached.width)));
+        let font_key = Self::key(font);
+        let hash = LayoutCache::hash_key(text, font_key, size, weight, style);
+        if let Some(hit) = self.layouts.borrow_mut().get(hash, text, font_key, size, weight, style) {
+            return Ok(Some(hit));
         }
         let utf16: Vec<u16> = text.encode_utf16().collect();
         let all = DWRITE_TEXT_RANGE {
@@ -346,21 +422,27 @@ impl Fonts {
             let mut metrics = DWRITE_TEXT_METRICS::default();
             layout.GetMetrics(&mut metrics)?;
             let width = metrics.widthIncludingTrailingWhitespace;
-            let mut layouts = self.layouts.borrow_mut();
-            // Bound the cache: morph font sizes and the clock must not accumulate layouts forever.
-            if layouts.len() == 128 {
-                layouts.pop_front();
-            }
-            layouts.push_back(TextLayout {
-                text: text.to_owned(),
-                font: Self::key(font),
-                size,
-                weight,
-                style,
-                layout: layout.clone(),
-                width,
-            });
-            Ok(Some((layout, width)))
+            let (mut line, mut lines) = ([DWRITE_LINE_METRICS::default()], 0);
+            let baseline = if layout.GetLineMetrics(Some(&mut line), &mut lines).is_ok() {
+                line[0].baseline
+            } else {
+                size
+            };
+            self.layouts.borrow_mut().insert(
+                hash,
+                TextLayout {
+                    text: text.to_owned(),
+                    font: font_key,
+                    size,
+                    weight,
+                    style,
+                    layout: layout.clone(),
+                    width,
+                    baseline,
+                    stamp: 0,
+                },
+            );
+            Ok(Some((layout, width, baseline)))
         }
     }
 }
@@ -371,7 +453,7 @@ impl TextMeasure for Fonts {
         self.layout(text, font, size, weight, TextStyle::default())
             .ok()
             .flatten()
-            .map_or(0.0, |(_, width)| width)
+            .map_or(0.0, |(_, width, _)| width)
     }
 }
 
@@ -548,6 +630,8 @@ struct DeviceResources<L: Look> {
     /// The outline of filled icons: SVG's default join, a miter that turns into a bevel past limit 4.
     /// Direct2D's own default limit is 10, which grows a spike where an outline doubles back.
     miter_stroke: ID2D1StrokeStyle1,
+    solid_line_stroke: ID2D1StrokeStyle1,
+    dash_strokes: HashMap<(u32, u32), ID2D1StrokeStyle1>,
     fonts: Fonts,
     // Built on first use: a view that never shows an icon or image never pays for it.
     icons: HashMap<L::Icon, ID2D1PathGeometry1>,
@@ -792,7 +876,7 @@ impl<L: Look> Renderer<L> {
     }
 
     pub fn trim(&self) -> Result<()> {
-        self.fonts.layouts.borrow_mut().clear();
+        self.fonts.layouts.borrow_mut().trim_to(TRIM_LAYOUTS);
         if let Some(r) = &self.resources {
             // SAFETY: releases only unused allocations on our own device.
             unsafe {
@@ -921,6 +1005,15 @@ impl<L: Look> DeviceResources<L> {
                 },
                 None,
             )?;
+            let solid_line_stroke = d2d.CreateStrokeStyle(
+                &D2D1_STROKE_STYLE_PROPERTIES1 {
+                    lineJoin: D2D1_LINE_JOIN_ROUND,
+                    miterLimit: 10.0,
+                    dashStyle: D2D1_DASH_STYLE_SOLID,
+                    ..Default::default()
+                },
+                None,
+            )?;
             let mut resources = Self {
                 config,
                 plain,
@@ -937,6 +1030,8 @@ impl<L: Look> DeviceResources<L> {
                 buffer: 0,
                 round_stroke,
                 miter_stroke,
+                solid_line_stroke,
+                dash_strokes: HashMap::new(),
                 fonts,
                 icons: HashMap::new(),
                 images: HashMap::new(),
@@ -1167,12 +1262,16 @@ impl<L: Look> DeviceResources<L> {
                 }
                 self.dc.PushAxisAlignedClip(&frame, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 let mut clips = Vec::new();
+                let mut groups = Vec::new();
                 for (item, bound) in scene.items.iter().zip(&bounds) {
                     if L::floats(item.id) {
                         continue;
                     }
                     if let Some(dirty) = &region
-                        && !matches!(item.kind, Kind::PushClip { .. })
+                        && !matches!(
+                            item.kind,
+                            Kind::PushClip { .. } | Kind::PopClip | Kind::PushGroup { .. } | Kind::PopGroup
+                        )
                         && let Some(r) = bound
                         && (margin + r.right() + 2.0 <= dirty.left
                             || margin + r.x - 2.0 >= dirty.right
@@ -1181,7 +1280,13 @@ impl<L: Look> DeviceResources<L> {
                     {
                         continue;
                     }
-                    self.draw(&item.kind, scene.height, &mut clips)?;
+                    self.draw(&item.kind, scene.height, frame, &mut clips, &mut groups)?;
+                }
+                while let Some((prev, layer)) = groups.pop() {
+                    if layer {
+                        self.dc.PopLayer();
+                    }
+                    self.dc.SetTransform(&prev);
                 }
                 while let Some(layer) = clips.pop() {
                     self.pop_clip(layer); // the scene left a clip open
@@ -1260,8 +1365,14 @@ impl<L: Look> DeviceResources<L> {
                     // always redraws the whole frame (`damage` treats it as touching the top edge).
                     for item in &scene.items {
                         if L::floats(item.id) {
-                            self.draw(&item.kind, scene.height, &mut clips)?;
+                            self.draw(&item.kind, scene.height, frame, &mut clips, &mut groups)?;
                         }
+                    }
+                    while let Some((prev, layer)) = groups.pop() {
+                        if layer {
+                            self.dc.PopLayer();
+                        }
+                        self.dc.SetTransform(&prev);
                     }
                 } else if region.is_some() {
                     self.dc.PopAxisAlignedClip();
@@ -1301,16 +1412,15 @@ impl<L: Look> DeviceResources<L> {
     /// Edges, changed clips and morphs retain the full draw.
     fn damage(&self, scene: &Scene<L>) -> Option<Vec<D2D_RECT_F>> {
         let previous = [self.buffers[0].as_ref()?, self.buffers[1].as_ref()?];
+        let is_struct = |i: &crate::scene::Item<L>| {
+            matches!(
+                i.kind,
+                Kind::PushClip { .. } | Kind::PopClip | Kind::PushGroup { .. } | Kind::PopGroup
+            )
+        };
         for before in previous {
             if before.height != scene.height
-                || !before
-                    .items
-                    .iter()
-                    .filter(|i| matches!(i.kind, Kind::PushClip { .. } | Kind::PopClip))
-                    .eq(scene
-                        .items
-                        .iter()
-                        .filter(|i| matches!(i.kind, Kind::PushClip { .. } | Kind::PopClip)))
+                || !before.items.iter().filter(|i| is_struct(i)).eq(scene.items.iter().filter(|i| is_struct(i)))
             {
                 return None;
             }
@@ -1332,6 +1442,12 @@ impl<L: Look> DeviceResources<L> {
                 ids.extend(all.into_iter().filter(|&id| !before.find(id).eq(scene.find(id))));
             }
         }
+        if ids.is_empty() {
+            return Some(Vec::new());
+        }
+        if ids.len() > 64 {
+            return None;
+        }
         // What floats above the window lies outside the scene box the regions are cut to.
         if previous
             .into_iter()
@@ -1341,60 +1457,63 @@ impl<L: Look> DeviceResources<L> {
         {
             return None;
         }
-        let mut regions: Vec<D2D_RECT_F> = Vec::new();
-        for id in ids {
-            let mut bounds = Rect::new(self.config.width, scene.height, -self.config.width, -scene.height);
-            let mut changed = false;
-            for image in previous.into_iter().chain([scene]) {
-                let mut clips = vec![Rect::new(0.0, 0.0, self.config.width, scene.height)];
-                for item in &image.items {
-                    match item.kind {
-                        Kind::PushClip { rect, .. } => {
-                            clips.push(rect);
-                        }
-                        Kind::PopClip => {
-                            clips.pop();
-                            continue;
-                        }
-                        _ => {}
-                    }
-                    if id != item.id {
+        // Single-pass O(N) accumulation of changed item bounds across [prev0, prev1, scene].
+        let mut per_id: HashMap<L::Id, Rect> = HashMap::with_capacity(ids.len());
+        for image in previous.into_iter().chain([scene]) {
+            let mut clips = vec![Rect::new(0.0, 0.0, self.config.width, scene.height)];
+            for item in &image.items {
+                match item.kind {
+                    Kind::PushClip { rect, .. } => {
+                        clips.push(rect);
                         continue;
                     }
-                    let Some(mut r) = self.bounds(&item.kind) else {
-                        continue;
-                    };
-                    for clip in &clips {
-                        let right = r.right().min(clip.right());
-                        let bottom = r.bottom().min(clip.bottom());
-                        r.x = r.x.max(clip.x);
-                        r.y = r.y.max(clip.y);
-                        r.w = right - r.x;
-                        r.h = bottom - r.y;
-                    }
-                    if r.w <= 0.0 || r.h <= 0.0 {
+                    Kind::PopClip => {
+                        clips.pop();
                         continue;
                     }
-                    let right = bounds.right().max(r.right());
-                    let bottom = bounds.bottom().max(r.bottom());
-                    bounds.x = bounds.x.min(r.x);
-                    bounds.y = bounds.y.min(r.y);
-                    bounds.w = right - bounds.x;
-                    bounds.h = bottom - bounds.y;
-                    changed = true;
+                    Kind::PushGroup { .. } | Kind::PopGroup => continue,
+                    _ => {}
                 }
+                if !ids.contains(&item.id) {
+                    continue;
+                }
+                let Some(mut r) = self.bounds(&item.kind) else {
+                    continue;
+                };
+                for clip in &clips {
+                    let right = r.right().min(clip.right());
+                    let bottom = r.bottom().min(clip.bottom());
+                    r.x = r.x.max(clip.x);
+                    r.y = r.y.max(clip.y);
+                    r.w = right - r.x;
+                    r.h = bottom - r.y;
+                }
+                if r.w <= 0.0 || r.h <= 0.0 {
+                    continue;
+                }
+                per_id
+                    .entry(item.id)
+                    .and_modify(|b| {
+                        let right = b.right().max(r.right());
+                        let bottom = b.bottom().max(r.bottom());
+                        b.x = b.x.min(r.x);
+                        b.y = b.y.min(r.y);
+                        b.w = right - b.x;
+                        b.h = bottom - b.y;
+                    })
+                    .or_insert(r);
             }
+        }
+        let (margin, top) = (self.margin(), self.top(scene.height));
+        let mut regions: Vec<D2D_RECT_F> = Vec::new();
+        for bounds in per_id.into_values() {
             // Include antialiasing and icon strokes, and align the clear to whole pixels.
-            let (margin, top) = (self.margin(), self.top(scene.height));
             let mut r = D2D_RECT_F {
                 left: ((margin + bounds.x - 2.0) * self.scale).floor() / self.scale,
                 top: ((top + bounds.y - 2.0) * self.scale).floor() / self.scale,
                 right: ((margin + bounds.right() + 2.0) * self.scale).ceil() / self.scale,
                 bottom: ((top + bounds.bottom() + 2.0) * self.scale).ceil() / self.scale,
             };
-            if !changed {
-                continue;
-            }
             if self.plain {
                 // nothing is drawn around the box: a change at its edge needs no more than the change itself
                 r.left = r.left.max(0.0);
@@ -1465,7 +1584,7 @@ impl<L: Look> DeviceResources<L> {
                 ..
             } => {
                 let layout = self.fonts.layout(text, L::face(*font), *size, *weight, style_of(kind));
-                let width = layout.ok().flatten().map_or(0.0, |(_, width)| width);
+                let width = layout.ok().flatten().map_or(0.0, |(_, width, _)| width);
                 let left = match align {
                     Align::Left => *x,
                     Align::Center => x - width / 2.0,
@@ -1481,13 +1600,20 @@ impl<L: Look> DeviceResources<L> {
                 let half = width / 2.0;
                 Rect::new(left - half, top - half, right - left + width, bottom - top + width)
             }
-            Kind::PopClip => return None,
+            Kind::PopClip | Kind::PushGroup { .. } | Kind::PopGroup => return None,
         })
     }
 
     /// Draws one item of a scene box `height` tall. `clips` records each open clip: true for a rounded
     /// one (a layer), false for an axis-aligned one.
-    fn draw(&mut self, kind: &Kind<L>, height: f32, clips: &mut Vec<bool>) -> Result<()> {
+    fn draw(
+        &mut self,
+        kind: &Kind<L>,
+        height: f32,
+        frame: D2D_RECT_F,
+        clips: &mut Vec<bool>,
+        groups: &mut Vec<(Matrix3x2, bool)>,
+    ) -> Result<()> {
         let (margin, top) = (self.margin(), self.top(height));
         let rect = |r: Rect| D2D_RECT_F {
             left: margin + r.x,
@@ -1570,18 +1696,12 @@ impl<L: Look> DeviceResources<L> {
                     ..
                 } => {
                     let style = style_of(kind);
-                    let Some((layout, width)) = self.fonts.layout(text, L::face(*font), *size, *weight, style)? else {
+                    let Some((layout, width, line_baseline)) = self.fonts.layout(text, L::face(*font), *size, *weight, style)? else {
                         return Ok(());
                     };
                     // A second font in the line can make the layout's own line taller, so the layout is
                     // positioned by its baseline.
                     let baseline = y + line_height / 2.0 + BASELINE * size;
-                    let (mut line, mut lines) = ([DWRITE_LINE_METRICS::default()], 0);
-                    let line_baseline = if layout.GetLineMetrics(Some(&mut line), &mut lines).is_ok() {
-                        line[0].baseline
-                    } else {
-                        *size
-                    };
                     let left = match align {
                         Align::Left => *x,
                         Align::Center => x - width / 2.0,
@@ -1607,38 +1727,55 @@ impl<L: Look> DeviceResources<L> {
                     if points.len() < 2 || width.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
                         return Ok(());
                     }
-                    let points: Vec<Vector2> = points
-                        .iter()
-                        .map(|p| Vector2 {
-                            X: margin + p.0,
-                            Y: place(p.1, top),
-                        })
-                        .collect();
-                    let geometry = self.d2d.CreatePathGeometry()?;
-                    let sink = geometry.Open()?;
-                    sink.BeginFigure(points[0], D2D1_FIGURE_BEGIN_HOLLOW);
-                    sink.AddLines(&points[1..]);
-                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
-                    sink.Close()?;
-                    // Direct2D counts dashes in line widths, and fails the frame on a pattern that SVG ignores.
-                    let dashes = dash
-                        .filter(|&(on, off)| on >= 0.0 && off >= 0.0 && on + off > 0.0)
-                        .map(|(on, off)| [on / width, off / width]);
-                    let stroke = self.d2d.CreateStrokeStyle(
-                        &D2D1_STROKE_STYLE_PROPERTIES1 {
-                            lineJoin: D2D1_LINE_JOIN_ROUND,
-                            miterLimit: 10.0,
-                            dashStyle: if dashes.is_some() {
-                                D2D1_DASH_STYLE_CUSTOM
+                    let stroke = match dash.filter(|&(on, off)| on >= 0.0 && off >= 0.0 && on + off > 0.0) {
+                        Some((on, off)) => {
+                            let (a, b) = (on / width, off / width);
+                            let key = (a.to_bits(), b.to_bits());
+                            if let Some(cached) = self.dash_strokes.get(&key) {
+                                cached.clone()
                             } else {
-                                D2D1_DASH_STYLE_SOLID
-                            },
-                            ..Default::default()
-                        },
-                        dashes.as_ref().map(|d| d.as_slice()),
-                    )?;
+                                let created = self.d2d.CreateStrokeStyle(
+                                    &D2D1_STROKE_STYLE_PROPERTIES1 {
+                                        lineJoin: D2D1_LINE_JOIN_ROUND,
+                                        miterLimit: 10.0,
+                                        dashStyle: D2D1_DASH_STYLE_CUSTOM,
+                                        ..Default::default()
+                                    },
+                                    Some(&[a, b]),
+                                )?;
+                                self.dash_strokes.insert(key, created.clone());
+                                created
+                            }
+                        }
+                        None => self.solid_line_stroke.clone(),
+                    };
                     self.brush.SetColor(&color(*c));
-                    self.dc.DrawGeometry(&geometry, &self.brush, *width, &stroke);
+                    if points.len() == 2 {
+                        let p0 = Vector2 {
+                            X: margin + points[0].0,
+                            Y: place(points[0].1, top),
+                        };
+                        let p1 = Vector2 {
+                            X: margin + points[1].0,
+                            Y: place(points[1].1, top),
+                        };
+                        self.dc.DrawLine(p0, p1, &self.brush, *width, &*stroke);
+                    } else {
+                        let points: Vec<Vector2> = points
+                            .iter()
+                            .map(|p| Vector2 {
+                                X: margin + p.0,
+                                Y: place(p.1, top),
+                            })
+                            .collect();
+                        let geometry = self.d2d.CreatePathGeometry()?;
+                        let sink = geometry.Open()?;
+                        sink.BeginFigure(points[0], D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink.AddLines(&points[1..]);
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        sink.Close()?;
+                        self.dc.DrawGeometry(&geometry, &self.brush, *width, &stroke);
+                    }
                 }
                 Kind::Image {
                     image,
@@ -1742,6 +1879,63 @@ impl<L: Look> DeviceResources<L> {
                     // A pop without a push is ignored: it must not close the frame clip.
                     if let Some(layer) = clips.pop() {
                         self.pop_clip(layer);
+                    }
+                }
+                Kind::PushGroup {
+                    dx,
+                    dy,
+                    scale,
+                    origin,
+                    opacity,
+                } => {
+                    let mut prev = Matrix3x2::default();
+                    self.dc.GetTransform(&mut prev);
+                    let scaled = (*scale - 1.0).abs() > 1e-4;
+                    if *dx != 0.0 || *dy != 0.0 || scaled {
+                        let s = *scale;
+                        let cx = margin + origin.0;
+                        let cy = top + origin.1;
+                        let local = Matrix3x2 {
+                            M11: s,
+                            M12: 0.0,
+                            M21: 0.0,
+                            M22: s,
+                            M31: cx * (1.0 - s) + *dx,
+                            M32: cy * (1.0 - s) + *dy,
+                        };
+                        let combined = Matrix3x2 {
+                            M11: local.M11 * prev.M11 + local.M12 * prev.M21,
+                            M12: local.M11 * prev.M12 + local.M12 * prev.M22,
+                            M21: local.M21 * prev.M11 + local.M22 * prev.M21,
+                            M22: local.M21 * prev.M12 + local.M22 * prev.M22,
+                            M31: local.M31 * prev.M11 + local.M32 * prev.M21 + prev.M31,
+                            M32: local.M31 * prev.M12 + local.M32 * prev.M22 + prev.M32,
+                        };
+                        self.dc.SetTransform(&combined);
+                    }
+                    let pushed_layer = *opacity < 0.999;
+                    if pushed_layer {
+                        let mut layer = D2D1_LAYER_PARAMETERS1 {
+                            contentBounds: frame,
+                            geometricMask: ManuallyDrop::new(None),
+                            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                            maskTransform: Matrix3x2::identity(),
+                            opacity: opacity.clamp(0.0, 1.0),
+                            opacityBrush: ManuallyDrop::new(None),
+                            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                        };
+                        self.dc.PushLayer(&layer, None);
+                        ManuallyDrop::drop(&mut layer.geometricMask);
+                        ManuallyDrop::drop(&mut layer.opacityBrush);
+                    }
+                    groups.push((prev, pushed_layer));
+                }
+                Kind::PopGroup => {
+                    if let Some((prev, layer)) = groups.pop() {
+                        if layer {
+                            self.dc.PopLayer();
+                        }
+                        self.dc.SetTransform(&prev);
                     }
                 }
             }

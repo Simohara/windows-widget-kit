@@ -199,6 +199,16 @@ pub enum Kind<L: Look> {
         radius: f32,
     },
     PopClip,
+    /// Shifts by `(dx, dy)`, scales by `scale` about `origin`, and multiplies opacity by `opacity`
+    /// for all items until the matching `PopGroup`.
+    PushGroup {
+        dx: f32,
+        dy: f32,
+        scale: f32,
+        origin: (f32, f32),
+        opacity: f32,
+    },
+    PopGroup,
 }
 
 #[derive(Clone, PartialEq, Debug)]

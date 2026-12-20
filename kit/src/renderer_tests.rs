@@ -227,4 +227,120 @@ mod recovery_tests {
             ]
         );
     }
+
+    #[test]
+    fn font_cache_holds_past_128_and_trim_keeps_hot_entries() -> Result<()> {
+        let fonts = Fonts::new(&[])?;
+        let face = Plain::face(());
+        for i in 0..300 {
+            let s = format!("row-{i}");
+            assert!(fonts.layout(&s, face, 14.0, 400, TextStyle::default())?.is_some());
+        }
+        assert_eq!(fonts.layouts.borrow().count, 300);
+        // Touch row-299 again and verify it survives trim_to(TRIM_LAYOUTS)
+        assert!(fonts.layout("row-299", face, 14.0, 400, TextStyle::default())?.is_some());
+        fonts.layouts.borrow_mut().trim_to(TRIM_LAYOUTS);
+        assert!(fonts.layouts.borrow().count <= TRIM_LAYOUTS + 1);
+        let hash = LayoutCache::hash_key("row-299", Fonts::key(face), 14.0, 400, TextStyle::default());
+        assert!(fonts.layouts.borrow_mut().get(hash, "row-299", Fonts::key(face), 14.0, 400, TextStyle::default()).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn push_group_transforms_and_fades_and_restores_state() -> Result<()> {
+        let grouped = Scene::<Plain> {
+            height: 40.0,
+            items: vec![
+                Item {
+                    id: 0,
+                    kind: Kind::Fill {
+                        rect: Rect::new(0.0, 0.0, 80.0, 40.0),
+                        radius: 0.0,
+                        color: Color::hex(0xffffff, 1.0),
+                    },
+                },
+                Item {
+                    id: 1,
+                    kind: Kind::PushGroup {
+                        dx: 20.0,
+                        dy: 0.0,
+                        scale: 1.0,
+                        origin: (0.0, 0.0),
+                        opacity: 0.5,
+                    },
+                },
+                Item {
+                    id: 2,
+                    kind: Kind::Fill {
+                        rect: Rect::new(10.0, 10.0, 10.0, 10.0),
+                        radius: 0.0,
+                        color: Color::hex(0x000000, 1.0),
+                    },
+                },
+                Item {
+                    id: 3,
+                    kind: Kind::PopGroup,
+                },
+                // After PopGroup, transform and opacity must be restored: (5, 10) is solid black.
+                Item {
+                    id: 4,
+                    kind: Kind::Fill {
+                        rect: Rect::new(5.0, 10.0, 4.0, 10.0),
+                        radius: 0.0,
+                        color: Color::hex(0x000000, 1.0),
+                    },
+                },
+            ],
+        };
+        let (w, _h, pixels) = draw_offscreen(&grouped, 80.0, 1.0, false)?;
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let idx = ((y * w + x) * 4) as usize;
+            [pixels[idx], pixels[idx + 1], pixels[idx + 2], pixels[idx + 3]]
+        };
+        // Unshifted original rect (12, 15) should stay white
+        assert_eq!(px(12, 15), [255, 255, 255, 255]);
+        // Shifted rect (35, 15) should be ~50% gray (0.5 opacity over white)
+        let gray = px(35, 15);
+        assert!((110..=145).contains(&gray[0]), "expected ~50% gray, got {gray:?}");
+        // Post-PopGroup rect (7, 15) should be solid black
+        assert_eq!(px(7, 15), [0, 0, 0, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn damage_short_circuits_above_64_and_merges_single_pass() -> Result<()> {
+        let make = |n: u8, color: Color| Scene::<Plain> {
+            height: 200.0,
+            items: (0..n)
+                .map(|i| Item {
+                    id: i,
+                    kind: Kind::Fill {
+                        rect: Rect::new(10.0, 10.0 + f32::from(i) * 2.0, 20.0, 1.0),
+                        radius: 0.0,
+                        color,
+                    },
+                })
+                .collect(),
+        };
+        let fonts = Fonts::new(&[])?;
+        let mut r = DeviceResources::<Plain>::build(None, fonts, CONFIG, true, (240, 200), 1.0)?;
+        let s1 = make(70, Color::hex(0xffffff, 1.0));
+        let s2 = make(70, Color::hex(0x000000, 1.0));
+        r.render(&s1)?;
+        r.render(&s1)?;
+        assert!(r.damage(&s2).is_none(), ">64 changed items must short-circuit to full draw");
+
+        let s3 = make(4, Color::hex(0xffffff, 1.0));
+        let mut s4 = s3.clone();
+        s4.items[1].kind = Kind::Fill {
+            rect: Rect::new(10.0, 12.0, 20.0, 1.0),
+            radius: 0.0,
+            color: Color::hex(0x000000, 1.0),
+        };
+        r.render(&s3)?;
+        r.render(&s3)?;
+        let regions = r.damage(&s4).expect("<=64 changed items should compute dirty rect");
+        assert_eq!(regions.len(), 1);
+        Ok(())
+    }
 }
