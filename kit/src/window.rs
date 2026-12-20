@@ -14,9 +14,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetCapture, GetKeyState, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
-    RegisterHotKey, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey,
-    VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    GetCapture, GetKeyState, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
+    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey, VK_CONTROL, VK_LWIN,
+    VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
@@ -66,13 +66,25 @@ pub enum Op {
     /// Dynamic UI scale multiplier (e.g. 0.8, 0.9, 1.0, 1.1) applied to Direct2D, pointer hit-testing, and window sizing.
     Scale(f32),
     /// Register a global hotkey (`WM_HOTKEY` -> `App::hotkey(id)`). Result reported via `App::hotkey_registered`.
-    RegisterHotKey { id: i32, modifiers: u32, vk: u32 },
+    RegisterHotKey {
+        id: i32,
+        modifiers: u32,
+        vk: u32,
+    },
     /// Unregister a global hotkey.
     UnregisterHotKey(i32),
     /// Expand into a topmost, non-activating, click-through overlay.
-    OverlayExpand { width: f32, height: f32, from_mini: bool },
+    OverlayExpand {
+        width: f32,
+        height: f32,
+        from_mini: bool,
+    },
     /// Collapse the overlay back to its previous framed window or mini panel.
-    OverlayCollapse { width: f32, height: f32, to_mini: bool },
+    OverlayCollapse {
+        width: f32,
+        height: f32,
+        to_mini: bool,
+    },
     Quit,
 }
 
@@ -152,6 +164,15 @@ enum OverlayAnim {
     },
 }
 
+#[derive(Clone, Copy)]
+struct SavedOverlay {
+    placement: WINDOWPLACEMENT,
+    screen_rect: RECT,
+    was_iconic: bool,
+    was_maximized: bool,
+    was_through: bool,
+}
+
 struct Window<A: App> {
     app: A,
     config: Config,
@@ -162,9 +183,10 @@ struct Window<A: App> {
     refresh_text: bool,
     tracking: bool,
     panel: bool,
+    desired_through: bool,
     overlay: bool,
     overlay_anim: Option<OverlayAnim>,
-    saved_overlay: Option<(RECT, bool, bool)>,
+    saved_overlay: Option<SavedOverlay>,
     registered_hotkeys: Vec<i32>,
     failed: Option<Error>,
 }
@@ -318,28 +340,45 @@ fn finish_overlay_collapse<A: App>(hwnd: HWND, to_mini: bool, restore_size: (f32
     }
     if to_mini {
         run_ops::<A>(hwnd, vec![Op::Panel(restore_size.0, restore_size.1)]);
-        if let Some((_, _, was_through)) = saved
-            && was_through
-        {
-            run_ops::<A>(hwnd, vec![Op::Through(true)]);
-        }
-    } else {
-        run_ops::<A>(hwnd, vec![Op::Framed(restore_size.0, restore_size.1)]);
-        if let Some((rect, was_iconic, _)) = saved {
-            // SAFETY: restoring saved framed window position/minimized state on our own window.
+        if let Some(s) = saved {
+            // SAFETY: restoring mini-panel screen coordinates on our own window.
             unsafe {
                 let _ = SetWindowPos(
                     hwnd,
-                    Some(HWND_NOTOPMOST),
-                    rect.left,
-                    rect.top,
-                    rect.right - rect.left,
-                    rect.bottom - rect.top,
+                    Some(HWND_TOPMOST),
+                    s.screen_rect.left,
+                    s.screen_rect.top,
+                    s.screen_rect.right - s.screen_rect.left,
+                    s.screen_rect.bottom - s.screen_rect.top,
                     SWP_NOACTIVATE,
                 );
-                if was_iconic {
-                    let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
-                }
+            }
+            if s.was_through {
+                run_ops::<A>(hwnd, vec![Op::Through(true)]);
+            }
+        }
+    } else {
+        run_ops::<A>(hwnd, vec![Op::Framed(restore_size.0, restore_size.1)]);
+        if let Some(mut s) = saved {
+            s.placement.showCmd = if s.was_iconic {
+                SW_SHOWMINNOACTIVE.0 as u32
+            } else if s.was_maximized {
+                SW_SHOWMAXIMIZED.0 as u32
+            } else {
+                SW_SHOWNOACTIVATE.0 as u32
+            };
+            // SAFETY: restoring saved WINDOWPLACEMENT (workspace coords + min/max state) on our own window.
+            unsafe {
+                let _ = SetWindowPlacement(hwnd, &s.placement);
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_NOTOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
             }
         }
     }
@@ -495,6 +534,7 @@ fn run_ops<A: App>(hwnd: HWND, ops: Vec<Op>) {
                     let _ = SetWindowPos(hwnd, Some(above), x, y, width, height, flags);
                 }
                 Op::Through(on) => {
+                    with::<A, _>(hwnd, |w| w.desired_through = on);
                     if on {
                         SetTimer(Some(hwnd), TIMER_THROUGH, 50, None);
                         SetTimer(Some(hwnd), TIMER_TOP, 1000, None);
@@ -505,21 +545,36 @@ fn run_ops<A: App>(hwnd: HWND, ops: Vec<Op>) {
                     pass::<A>(hwnd, on);
                 }
                 Op::Scale(scale) => {
-                    with::<A, _>(hwnd, |w| {
+                    let min_cfg = with::<A, _>(hwnd, |w| {
                         w.renderer.set_ui_scale(scale);
                         w.dirty = true;
                         w.shown = None;
-                    });
+                        (!w.panel && !w.overlay).then_some(w.config.min)
+                    })
+                    .flatten();
+                    if let Some(min) = min_cfg
+                        && !IsIconic(hwnd).as_bool()
+                        && !IsZoomed(hwnd).as_bool()
+                    {
+                        let (min_w, min_h, _) = outer(hwnd, FRAMED, min, scale);
+                        let cur_w = at.right - at.left;
+                        let cur_h = at.bottom - at.top;
+                        if cur_w < min_w || cur_h < min_h {
+                            let _ = SetWindowPos(
+                                hwnd,
+                                None,
+                                0,
+                                0,
+                                cur_w.max(min_w),
+                                cur_h.max(min_h),
+                                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                        }
+                    }
                 }
                 Op::RegisterHotKey { id, modifiers, vk } => {
                     let _ = UnregisterHotKey(Some(hwnd), id);
-                    let ok = RegisterHotKey(
-                        Some(hwnd),
-                        id,
-                        HOT_KEY_MODIFIERS(modifiers | MOD_NOREPEAT.0),
-                        vk,
-                    )
-                    .is_ok();
+                    let ok = RegisterHotKey(Some(hwnd), id, HOT_KEY_MODIFIERS(modifiers | MOD_NOREPEAT.0), vk).is_ok();
                     let follow = with::<A, _>(hwnd, |w| {
                         if ok && !w.registered_hotkeys.contains(&id) {
                             w.registered_hotkeys.push(id);
@@ -539,25 +594,30 @@ fn run_ops<A: App>(hwnd: HWND, ops: Vec<Op>) {
                         w.registered_hotkeys.retain(|&x| x != id);
                     });
                 }
-                Op::OverlayExpand { width, height, from_mini } => {
+                Op::OverlayExpand {
+                    width,
+                    height,
+                    from_mini,
+                } => {
                     let _ = KillTimer(Some(hwnd), TIMER_THROUGH);
                     let _ = KillTimer(Some(hwnd), TIMER_TOP);
-                    let was_through = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & THROUGH) == THROUGH;
+                    let already_saved = with::<A, _>(hwnd, |w| w.saved_overlay).flatten();
+                    let was_through = with::<A, _>(hwnd, |w| w.desired_through).unwrap_or(false);
                     let was_iconic = IsIconic(hwnd).as_bool();
-                    let saved_rect = if was_iconic || IsZoomed(hwnd).as_bool() {
-                        let mut placement = WINDOWPLACEMENT {
-                            length: size_of::<WINDOWPLACEMENT>() as u32,
-                            ..Default::default()
-                        };
-                        if GetWindowPlacement(hwnd, &mut placement).is_ok() {
-                            placement.rcNormalPosition
-                        } else {
-                            at
-                        }
-                    } else {
-                        at
+                    let mut placement = WINDOWPLACEMENT {
+                        length: size_of::<WINDOWPLACEMENT>() as u32,
+                        ..Default::default()
                     };
-                    if was_iconic {
+                    let _ = GetWindowPlacement(hwnd, &mut placement);
+                    let was_maximized = IsZoomed(hwnd).as_bool() || placement.showCmd == SW_SHOWMAXIMIZED.0 as u32;
+                    let saved = already_saved.unwrap_or(SavedOverlay {
+                        placement,
+                        screen_rect: at,
+                        was_iconic,
+                        was_maximized,
+                        was_through,
+                    });
+                    if was_iconic || was_maximized {
                         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                         let _ = GetWindowRect(hwnd, &mut at);
                     }
@@ -570,7 +630,9 @@ fn run_ops<A: App>(hwnd: HWND, ops: Vec<Op>) {
                     with::<A, _>(hwnd, |w| {
                         w.panel = true;
                         w.overlay = true;
-                        w.saved_overlay = Some((saved_rect, was_iconic, was_through));
+                        if w.saved_overlay.is_none() {
+                            w.saved_overlay = Some(saved);
+                        }
                         w.dirty = true;
                         w.shown = None;
                         w.renderer.set_translucent(true);
@@ -621,7 +683,7 @@ fn run_ops<A: App>(hwnd: HWND, ops: Vec<Op>) {
                 Op::OverlayCollapse { width, height, to_mini } => {
                     let saved = with::<A, _>(hwnd, |w| w.saved_overlay).flatten();
                     if to_mini {
-                        let to_rect = saved.map(|s| s.0).unwrap_or_else(|| {
+                        let to_rect = saved.map(|s| s.screen_rect).unwrap_or_else(|| {
                             let (tw, th, work) = outer(hwnd, PANEL, (width, height), ui_scale);
                             clamp_rect(at.left, at.top, tw, th, work)
                         });
@@ -742,9 +804,10 @@ extern "system" fn wndproc<A: App>(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 with::<A, _>(hwnd, |w| w.dirty = true);
             }
             WM_GETMINMAXINFO => {
-                if let Some((min, ui_scale)) =
-                    with::<A, _>(hwnd, |w| (!w.panel && !w.overlay).then_some((w.config.min, w.renderer.ui_scale())))
-                        .flatten()
+                if let Some((min, ui_scale)) = with::<A, _>(hwnd, |w| {
+                    (!w.panel && !w.overlay).then_some((w.config.min, w.renderer.ui_scale()))
+                })
+                .flatten()
                     && let Some(info) = (lp.0 as *mut MINMAXINFO).as_mut()
                 {
                     let (x, y, _) = outer(hwnd, FRAMED, min, ui_scale);
@@ -905,6 +968,7 @@ fn pump<A: App>(
         refresh_text: true,
         tracking: false,
         panel: false,
+        desired_through: false,
         overlay: false,
         overlay_anim: None,
         saved_overlay: None,
@@ -923,8 +987,7 @@ fn pump<A: App>(
         let mut msg = MSG::default();
         loop {
             let busy = client(hwnd).is_some()
-                && with::<A, _>(hwnd, |w| w.dirty || w.app.animating() || w.overlay_anim.is_some())
-                    .unwrap_or(false);
+                && with::<A, _>(hwnd, |w| w.dirty || w.app.animating() || w.overlay_anim.is_some()).unwrap_or(false);
             if !busy && GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
                 break;
             } else if !busy {
@@ -1186,6 +1249,112 @@ mod tests {
         assert!(!reg.borrow().is_empty());
         assert_eq!(reg.borrow()[0].0, 1);
         assert!(styles.borrow().iter().any(|&s| (s & OVERLAY_EX) == OVERLAY_EX));
+        Ok(())
+    }
+
+    #[test]
+    fn scale_up_clamps_window_to_min_logical_size() -> Result<()> {
+        struct ScaleUpApp {
+            step: usize,
+            sizes: Rc<RefCell<Vec<(f32, f32)>>>,
+        }
+        impl App for ScaleUpApp {
+            type Look = Plain;
+            fn tick(&mut self, _: f64, size: (f32, f32), _: f32) {
+                self.sizes.borrow_mut().push(size);
+            }
+            fn scene(&self) -> Scene<Plain> {
+                Scene {
+                    height: 0.0,
+                    items: Vec::new(),
+                }
+            }
+            fn take_ops(&mut self) -> Vec<Op> {
+                self.step += 1;
+                match self.step {
+                    1 => vec![Op::Scale(0.8), Op::Framed(480.0, 400.0)],
+                    2 => vec![Op::Scale(1.1)],
+                    3 => vec![Op::Quit],
+                    _ => Vec::new(),
+                }
+            }
+        }
+        let config = Config {
+            title: "",
+            class: "KitScaleUpMinTest",
+            size: (480.0, 400.0),
+            min: (480.0, 400.0),
+            icon: None,
+        };
+        let sizes = Rc::<RefCell<Vec<(f32, f32)>>>::default();
+        run(config, |_| ScaleUpApp {
+            step: 0,
+            sizes: sizes.clone(),
+        })?;
+        let last = sizes.borrow().last().copied().unwrap_or((0.0, 0.0));
+        assert!(last.0 >= 479.0 && last.1 >= 399.0, "expected >= 480x400, got {last:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn locked_mini_restores_desired_through_after_overlay_round_trip() -> Result<()> {
+        struct RoundTripApp {
+            step: usize,
+            throughs: Rc<RefCell<Vec<bool>>>,
+        }
+        impl App for RoundTripApp {
+            type Look = Plain;
+            fn tick(&mut self, _: f64, _: (f32, f32), _: f32) {
+                // SAFETY: reads the styles of this test's own window.
+                let through = unsafe {
+                    let Ok(hwnd) = FindWindowW(w!("KitMiniThroughRoundTripTest"), None) else {
+                        return;
+                    };
+                    (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & THROUGH) == THROUGH
+                };
+                self.throughs.borrow_mut().push(through);
+            }
+            fn scene(&self) -> Scene<Plain> {
+                Scene {
+                    height: 0.0,
+                    items: Vec::new(),
+                }
+            }
+            fn is_drag_area(&self, _x: f32, _y: f32) -> bool {
+                true
+            }
+            fn take_ops(&mut self) -> Vec<Op> {
+                self.step += 1;
+                match self.step {
+                    1 => vec![Op::Panel(260.0, 174.0), Op::Through(true)],
+                    2 => vec![Op::OverlayExpand {
+                        width: 480.0,
+                        height: 400.0,
+                        from_mini: true,
+                    }],
+                    3 => vec![Op::OverlayCollapse {
+                        width: 260.0,
+                        height: 174.0,
+                        to_mini: true,
+                    }],
+                    25 => vec![Op::Quit],
+                    _ => Vec::new(),
+                }
+            }
+        }
+        let config = Config {
+            title: "",
+            class: "KitMiniThroughRoundTripTest",
+            size: (480.0, 400.0),
+            min: (480.0, 400.0),
+            icon: None,
+        };
+        let throughs = Rc::<RefCell<Vec<bool>>>::default();
+        run(config, |_| RoundTripApp {
+            step: 0,
+            throughs: throughs.clone(),
+        })?;
+        assert_eq!(throughs.borrow().last().copied(), Some(true));
         Ok(())
     }
 }

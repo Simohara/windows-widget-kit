@@ -707,7 +707,8 @@ impl<L: Look> Renderer<L> {
     pub fn prepare(&mut self, hwnd: HWND, refresh_text: bool) -> Result<bool> {
         let result = (|| {
             if self.resources.is_none() {
-                let mut resources = DeviceResources::new(hwnd, self.fonts.clone(), self.config, self.plain, self.ui_scale)?;
+                let mut resources =
+                    DeviceResources::new(hwnd, self.fonts.clone(), self.config, self.plain, self.ui_scale)?;
                 resources.set_translucent(self.translucent);
                 resources.overlay_opacity = self.overlay_opacity;
                 resources.overlay_scale = self.overlay_scale;
@@ -1681,8 +1682,18 @@ impl<L: Look> DeviceResources<L> {
                             M32: place.M32 + y - x * sin - y * cos,
                         };
                     }
+                    let mut base_tx = Matrix3x2::default();
+                    self.dc.GetTransform(&mut base_tx);
+                    let combined = Matrix3x2 {
+                        M11: place.M11 * base_tx.M11 + place.M12 * base_tx.M21,
+                        M12: place.M11 * base_tx.M12 + place.M12 * base_tx.M22,
+                        M21: place.M21 * base_tx.M11 + place.M22 * base_tx.M21,
+                        M22: place.M21 * base_tx.M12 + place.M22 * base_tx.M22,
+                        M31: place.M31 * base_tx.M11 + place.M32 * base_tx.M21 + base_tx.M31,
+                        M32: place.M31 * base_tx.M12 + place.M32 * base_tx.M22 + base_tx.M32,
+                    };
                     self.brush.SetColor(&color(*c));
-                    self.dc.SetTransform(&place);
+                    self.dc.SetTransform(&combined);
                     if style.miter {
                         if style.filled {
                             self.dc.FillGeometry(&geometry, &self.brush, None);
@@ -1694,7 +1705,7 @@ impl<L: Look> DeviceResources<L> {
                         }
                         self.dc.DrawGeometry(&geometry, &self.brush, stroke, &self.round_stroke);
                     }
-                    self.dc.SetTransform(&Matrix3x2::identity());
+                    self.dc.SetTransform(&base_tx);
                 }
                 Kind::PushClip { rect: r, radius } => {
                     if *radius > 0.0 {
