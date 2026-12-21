@@ -135,6 +135,8 @@ pub trait App {
     fn key_down(&mut self, _vk: u32, _modifiers: u32) -> bool {
         false
     }
+    /// Window lost activation/focus (`WM_ACTIVATE` with `WA_INACTIVE`, e.g. Alt-Tab, clicking away, or minimizing).
+    fn focus_lost(&mut self) {}
     /// Asked for after every call above. What is asked for while a scene is made happens before that scene shows.
     fn take_ops(&mut self) -> Vec<Op> {
         Vec::new()
@@ -974,6 +976,10 @@ extern "system" fn wndproc<A: App>(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 return LRESULT(if drag == Some(true) { HTCAPTION } else { HTCLIENT } as isize);
             }
             WM_NCLBUTTONDBLCLK if is_panel() => tell::<A>(hwnd, |w| w.app.double_click()),
+            WM_ACTIVATE if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE => {
+                tell::<A>(hwnd, |w| w.app.focus_lost());
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
             WM_HOTKEY => tell::<A>(hwnd, |w| w.app.hotkey(wp.0 as i32)),
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let mut mods = 0u32;
@@ -2218,5 +2224,121 @@ mod tests {
             assert!(!destroyed_zoomed);
         }
         Ok(())
+    }
+
+    #[test]
+    fn wm_activate_inactive_calls_focus_lost_and_runs_ops() -> Result<()> {
+        let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct FocusApp {
+            lost: usize,
+            ops: Vec<Op>,
+        }
+        impl App for FocusApp {
+            type Look = Plain;
+            fn tick(&mut self, _: f64, _: (f32, f32), _: f32) {}
+            fn scene(&self) -> Scene<Plain> {
+                Scene {
+                    height: 100.0,
+                    items: Vec::new(),
+                }
+            }
+            fn focus_lost(&mut self) {
+                self.lost += 1;
+                self.ops.push(Op::RegisterHotKey {
+                    id: 901,
+                    modifiers: 0,
+                    vk: 0x7A, // VK_F11
+                });
+            }
+            fn take_ops(&mut self) -> Vec<Op> {
+                std::mem::take(&mut self.ops)
+            }
+        }
+        // SAFETY: hidden Win32 test window created and destroyed on the test thread.
+        unsafe {
+            let instance: HINSTANCE = GetModuleHandleW(None)?.into();
+            let class = "WidgetKitFocusLostTest";
+            let wide: Vec<u16> = class.encode_utf16().chain(Some(0)).collect();
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(wndproc::<FocusApp>),
+                hInstance: instance,
+                lpszClassName: PCWSTR(wide.as_ptr()),
+                ..Default::default()
+            });
+            let hwnd = CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP,
+                PCWSTR(wide.as_ptr()),
+                w!(""),
+                FRAMED,
+                0,
+                0,
+                300,
+                200,
+                None,
+                None,
+                Some(instance),
+                None,
+            )?;
+            let renderer = Renderer::plain(hwnd)?;
+            let slot = RefCell::new(Some(Window {
+                app: FocusApp {
+                    lost: 0,
+                    ops: Vec::new(),
+                },
+                config: Config {
+                    title: "",
+                    class,
+                    size: (300.0, 200.0),
+                    min: (200.0, 150.0),
+                    icon: None,
+                },
+                renderer,
+                started: Instant::now(),
+                shown: None,
+                dirty: false,
+                refresh_text: false,
+                tracking: false,
+                panel: false,
+                desired_through: false,
+                overlay: false,
+                overlay_anim: None,
+                saved_overlay: None,
+                registered_hotkeys: Vec::new(),
+                held: false,
+                drew: false,
+                wake_at: None,
+                failed: None,
+            }));
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, &slot as *const _ as isize);
+
+            // Active (WA_ACTIVE = 1) must not call focus_lost
+            wndproc::<FocusApp>(hwnd, WM_ACTIVATE, WPARAM(1), LPARAM(0));
+            assert_eq!(slot.borrow().as_ref().unwrap().app.lost, 0);
+
+            // Inactive (WA_INACTIVE = 0) must call focus_lost and execute its ops immediately
+            wndproc::<FocusApp>(hwnd, WM_ACTIVATE, WPARAM(WA_INACTIVE as usize), LPARAM(0));
+            {
+                let borrow = slot.borrow();
+                let win = borrow.as_ref().unwrap();
+                assert_eq!(win.app.lost, 1);
+                assert!(win.dirty);
+                assert!(win.registered_hotkeys.contains(&901));
+            }
+
+            let ids = slot
+                .borrow_mut()
+                .as_mut()
+                .map(|w| std::mem::take(&mut w.registered_hotkeys))
+                .unwrap_or_default();
+            for id in ids {
+                let _ = UnregisterHotKey(Some(hwnd), id);
+            }
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            slot.take();
+            let _ = DestroyWindow(hwnd);
+            let mut msg = MSG::default();
+            let _ = PeekMessageW(&mut msg, None, WM_QUIT, WM_QUIT, PM_REMOVE);
+            Ok(())
+        }
     }
 }
