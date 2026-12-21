@@ -194,7 +194,8 @@ struct Window<A: App> {
     overlay_anim: Option<OverlayAnim>,
     saved_overlay: Option<SavedOverlay>,
     registered_hotkeys: Vec<i32>,
-    presented: bool,
+    held: bool,
+    drew: bool,
     failed: Option<Error>,
 }
 
@@ -234,11 +235,19 @@ fn draw<A: App>(hwnd: HWND) {
 }
 
 impl<A: App> Window<A> {
+    fn needs_draw(&self) -> bool {
+        self.dirty || (!self.drew && (self.app.animating() || self.overlay_anim.is_some()))
+    }
+
     fn frame(&mut self, hwnd: HWND) -> Result<Vec<Op>> {
         let Some((width, height)) = client(hwnd) else {
             return Ok(Vec::new());
         };
+        if !self.renderer.has_device() {
+            (self.shown, self.held) = (None, false);
+        }
         if !self.renderer.prepare(hwnd, self.refresh_text)? {
+            (self.shown, self.dirty, self.held) = (None, true, false);
             return Ok(Vec::new()); // the device was lost: the next frame makes another
         }
         if self.refresh_text {
@@ -246,9 +255,10 @@ impl<A: App> Window<A> {
         }
         let scale = self.renderer.scale();
         let size = (width as f32 / scale, height as f32 / scale);
-        let pre_waited = self.presented && (self.app.animating() || self.overlay_anim.is_some());
-        if pre_waited {
+        let animating = self.app.animating() || self.overlay_anim.is_some();
+        if animating && !self.held {
             self.renderer.wait_frame();
+            self.held = true;
         }
         self.app.tick(self.started.elapsed().as_secs_f64(), size, scale);
         let scene = self.app.scene();
@@ -257,8 +267,8 @@ impl<A: App> Window<A> {
             return Ok(ops);
         }
         self.dirty = false;
+        self.drew = true;
         if self.shown.as_ref() == Some(&scene) {
-            self.presented = false;
             if self.app.animating() {
                 // SAFETY: waits for the compositor's next frame, instead of one of ours.
                 unsafe {
@@ -267,14 +277,15 @@ impl<A: App> Window<A> {
             }
             return Ok(ops);
         }
-        if !pre_waited {
+        if !self.held {
             self.renderer.wait_frame();
+            self.held = true;
         }
         if self.renderer.render(&scene)? {
             self.shown = Some(scene);
-            self.presented = true;
+            self.held = false;
         } else {
-            (self.shown, self.dirty, self.presented) = (None, true, false);
+            (self.shown, self.dirty, self.held) = (None, true, false);
         }
         // SAFETY: a timer on our own window; setting it again starts it anew.
         unsafe {
@@ -410,7 +421,11 @@ fn finish_overlay_collapse<A: App>(hwnd: HWND, to_mini: bool, restore_size: (f32
 }
 
 fn tick_overlay_anim<A: App>(hwnd: HWND) {
-    let anim = with::<A, _>(hwnd, |w| w.overlay_anim).flatten();
+    let anim = with::<A, _>(hwnd, |w| {
+        w.drew = false;
+        w.overlay_anim
+    })
+    .flatten();
     let Some(anim) = anim else { return };
     match anim {
         OverlayAnim::Morph {
@@ -1002,7 +1017,8 @@ fn pump<A: App>(
         overlay_anim: None,
         saved_overlay: None,
         registered_hotkeys: Vec::new(),
-        presented: false,
+        held: false,
+        drew: false,
         failed: None,
     }));
     // SAFETY: `run` owns the slot and clears this pointer before it goes.
@@ -1043,7 +1059,7 @@ fn pump<A: App>(
                 DispatchMessageW(&msg);
             }
             tick_overlay_anim::<A>(hwnd);
-            if with::<A, _>(hwnd, |w| w.dirty || w.app.animating() || w.overlay_anim.is_some()).unwrap_or(false) {
+            if with::<A, _>(hwnd, |w| w.needs_draw()).unwrap_or(false) {
                 draw::<A>(hwnd);
             }
         }
@@ -1397,5 +1413,269 @@ mod tests {
         })?;
         assert_eq!(throughs.borrow().last().copied(), Some(true));
         Ok(())
+    }
+
+    #[test]
+    fn held_slot_tracks_early_returns_device_loss_and_morph_wm_size() -> Result<()> {
+        use std::time::Duration;
+
+        struct SlotApp {
+            animating: bool,
+            height: f32,
+            track_height: bool,
+            ops: Vec<Op>,
+            ticks: usize,
+        }
+        impl App for SlotApp {
+            type Look = Plain;
+            fn tick(&mut self, _: f64, (_, h): (f32, f32), _: f32) {
+                self.ticks += 1;
+                if self.track_height {
+                    self.height = h;
+                }
+            }
+            fn scene(&self) -> Scene<Plain> {
+                Scene {
+                    height: self.height,
+                    items: Vec::new(),
+                }
+            }
+            fn animating(&self) -> bool {
+                self.animating
+            }
+            fn take_ops(&mut self) -> Vec<Op> {
+                std::mem::take(&mut self.ops)
+            }
+        }
+
+        let wide: Vec<u16> = "KitHeldSlotTest".encode_utf16().chain(Some(0)).collect();
+        // SAFETY: hidden test-owned window with matching wndproc; GWLP_USERDATA is cleared before drop.
+        unsafe {
+            let instance: HINSTANCE = GetModuleHandleW(None)?.into();
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(wndproc::<SlotApp>),
+                hInstance: instance,
+                lpszClassName: PCWSTR(wide.as_ptr()),
+                ..Default::default()
+            });
+            let hwnd = CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP,
+                PCWSTR(wide.as_ptr()),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                200,
+                120,
+                None,
+                None,
+                Some(instance),
+                None,
+            )?;
+            let config = Config {
+                title: "",
+                class: "KitHeldSlotTest",
+                size: (200.0, 120.0),
+                min: (100.0, 80.0),
+                icon: None,
+            };
+            let renderer = Renderer::plain(hwnd)?;
+            let slot = RefCell::new(Some(Window {
+                app: SlotApp {
+                    animating: false,
+                    height: 100.0,
+                    track_height: false,
+                    ops: Vec::new(),
+                    ticks: 0,
+                },
+                config,
+                renderer,
+                started: Instant::now(),
+                shown: None,
+                dirty: true,
+                refresh_text: false,
+                tracking: false,
+                panel: false,
+                desired_through: false,
+                overlay: false,
+                overlay_anim: None,
+                saved_overlay: None,
+                registered_hotkeys: Vec::new(),
+                held: false,
+                drew: false,
+                failed: None,
+            }));
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, &slot as *const _ as isize);
+
+            let result = (|| -> Result<()> {
+                let check = |f: &mut dyn FnMut(&mut Window<SlotApp>) -> Result<()>| -> Result<()> {
+                    let mut guard = slot.borrow_mut();
+                    let w = guard.as_mut().ok_or(Error::from(E_POINTER))?;
+                    f(w)
+                };
+
+                // 1. Initial present acquires and releases the frame slot.
+                check(&mut |w| {
+                    assert!(w.frame(hwnd)?.is_empty());
+                    assert!(!w.held);
+                    assert!(w.drew);
+                    Ok(())
+                })?;
+
+                // 2. Animating frame with non-empty ops early-returns while keeping `held == true`.
+                check(&mut |w| {
+                    w.app.animating = true;
+                    w.app.ops = vec![Op::Through(false)];
+                    let ops = w.frame(hwnd)?;
+                    assert_eq!(ops, vec![Op::Through(false)]);
+                    assert!(w.held, "pre-waited slot must stay held across ops early return");
+                    Ok(())
+                })?;
+
+                // 3. Unchanged scene while `held == true` must not re-wait (no 1000ms stall) and stays held.
+                check(&mut |w| {
+                    let t0 = Instant::now();
+                    assert!(w.frame(hwnd)?.is_empty());
+                    assert!(t0.elapsed() < Duration::from_millis(500), "stalled on held slot");
+                    assert!(w.held, "unchanged scene early return must keep slot held");
+                    Ok(())
+                })?;
+
+                // 4. Changed scene consumes the already-held slot without stalling and clears `held`.
+                check(&mut |w| {
+                    w.app.height = 110.0;
+                    let t0 = Instant::now();
+                    assert!(w.frame(hwnd)?.is_empty());
+                    assert!(t0.elapsed() < Duration::from_millis(500), "stalled before present");
+                    assert!(!w.held, "present must release held slot");
+                    Ok(())
+                })?;
+
+                // 5. Unchanged animating frame acquires `held`; later non-animating change consumes it.
+                check(&mut |w| {
+                    assert!(w.frame(hwnd)?.is_empty());
+                    assert!(w.held);
+                    w.app.animating = false;
+                    w.app.height = 115.0;
+                    let t0 = Instant::now();
+                    assert!(w.frame(hwnd)?.is_empty());
+                    assert!(t0.elapsed() < Duration::from_millis(500), "stalled on non-animating present");
+                    assert!(!w.held);
+                    Ok(())
+                })?;
+
+                // 6. Device loss while `held == true`: `prepare()` recreating DeviceResources clears `held`
+                // even if the frame early-returns via ops before `render()`.
+                check(&mut |w| {
+                    w.app.animating = true;
+                    assert!(w.frame(hwnd)?.is_empty());
+                    assert!(w.held);
+                    w.renderer.lose_device();
+                    w.app.animating = false;
+                    w.app.ops = vec![Op::Through(false)];
+                    assert_eq!(w.frame(hwnd)?, vec![Op::Through(false)]);
+                    assert!(!w.held, "recreating DeviceResources must clear stale held flag");
+                    // Subsequent present on the fresh swap chain works cleanly without stalling.
+                    let t0 = Instant::now();
+                    assert!(w.frame(hwnd)?.is_empty());
+                    assert!(t0.elapsed() < Duration::from_millis(500));
+                    assert!(!w.held);
+                    Ok(())
+                })?;
+
+                // 7. Morph tick triggering synchronous WM_SIZE already draws; `needs_draw()` must be false.
+                check(&mut |w| {
+                    w.app.track_height = true;
+                    w.overlay_anim = Some(OverlayAnim::Morph {
+                        from: RECT {
+                            left: 0,
+                            top: 0,
+                            right: 200,
+                            bottom: 120,
+                        },
+                        to: RECT {
+                            left: 0,
+                            top: 0,
+                            right: 320,
+                            bottom: 220,
+                        },
+                        started: Instant::now() - Duration::from_millis(50),
+                        duration: 1.0,
+                        collapsing: false,
+                        to_mini: false,
+                        restore_size: (320.0, 220.0),
+                    });
+                    w.dirty = false;
+                    Ok(())
+                })?;
+                let ticks_before = with::<SlotApp, _>(hwnd, |w| w.app.ticks).unwrap_or(0);
+                let t0 = Instant::now();
+                tick_overlay_anim::<SlotApp>(hwnd);
+                assert!(t0.elapsed() < Duration::from_millis(500));
+                check(&mut |w| {
+                    assert_eq!(w.app.ticks, ticks_before + 1, "WM_SIZE should draw exactly once");
+                    assert!(w.drew);
+                    assert!(!w.held);
+                    assert!(!w.needs_draw(), "must not invoke redundant second draw after WM_SIZE");
+                    Ok(())
+                })?;
+
+                // 8. Morph tick with unchanged rect (no WM_SIZE) still asks pump to draw; drawing leaves
+                // `held == true` on unchanged scene, and the next WM_SIZE resize consumes that held slot.
+                let mut cur = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut cur);
+                check(&mut |w| {
+                    w.overlay_anim = Some(OverlayAnim::Morph {
+                        from: cur,
+                        to: cur,
+                        started: Instant::now() - Duration::from_millis(50),
+                        duration: 1.0,
+                        collapsing: false,
+                        to_mini: false,
+                        restore_size: (320.0, 220.0),
+                    });
+                    w.dirty = false;
+                    Ok(())
+                })?;
+                tick_overlay_anim::<SlotApp>(hwnd);
+                check(&mut |w| {
+                    assert!(!w.drew);
+                    assert!(w.needs_draw(), "must still draw when SetWindowPos did not trigger WM_SIZE");
+                    assert!(w.frame(hwnd)?.is_empty());
+                    assert!(w.held, "unchanged morph frame keeps slot held");
+                    w.overlay_anim = Some(OverlayAnim::Morph {
+                        from: cur,
+                        to: RECT {
+                            left: cur.left,
+                            top: cur.top,
+                            right: cur.right + 40,
+                            bottom: cur.bottom + 30,
+                        },
+                        started: Instant::now() - Duration::from_millis(50),
+                        duration: 1.0,
+                        collapsing: false,
+                        to_mini: false,
+                        restore_size: (360.0, 250.0),
+                    });
+                    Ok(())
+                })?;
+                let t0 = Instant::now();
+                tick_overlay_anim::<SlotApp>(hwnd);
+                assert!(t0.elapsed() < Duration::from_millis(500), "WM_SIZE stalled on held slot");
+                check(&mut |w| {
+                    assert!(w.drew);
+                    assert!(!w.held, "WM_SIZE present must release held slot across ResizeBuffers");
+                    assert!(!w.needs_draw());
+                    Ok(())
+                })?;
+
+                Ok(())
+            })();
+
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            slot.take();
+            let _ = DestroyWindow(hwnd);
+            result
+        }
     }
 }

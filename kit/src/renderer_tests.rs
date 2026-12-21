@@ -343,4 +343,69 @@ mod recovery_tests {
         assert_eq!(regions.len(), 1);
         Ok(())
     }
+
+    #[test]
+    fn push_group_forces_full_redraw_across_three_frames() -> Result<()> {
+        let grouped = |fill: Color| Scene::<Plain> {
+            height: 40.0,
+            items: vec![
+                Item {
+                    id: 0,
+                    kind: Kind::Fill {
+                        rect: Rect::new(0.0, 0.0, 100.0, 40.0),
+                        radius: 0.0,
+                        color: Color::hex(0xffffff, 1.0),
+                    },
+                },
+                Item {
+                    id: 1,
+                    kind: Kind::PushGroup {
+                        dx: 30.0,
+                        dy: 0.0,
+                        scale: 1.0,
+                        origin: (0.0, 0.0),
+                        opacity: 1.0,
+                    },
+                },
+                Item {
+                    id: 2,
+                    kind: Kind::Fill {
+                        rect: Rect::new(10.0, 10.0, 10.0, 10.0),
+                        radius: 0.0,
+                        color: fill,
+                    },
+                },
+                Item {
+                    id: 3,
+                    kind: Kind::PopGroup,
+                },
+            ],
+        };
+        let fonts = Fonts::new(&[])?;
+        let mut r = DeviceResources::<Plain>::build(None, fonts, CONFIG, true, (100, 40), 1.0)?;
+        let s1 = grouped(Color::hex(0xcc2222, 1.0));
+        let s2 = grouped(Color::hex(0x2244cc, 1.0));
+        r.render(&s1)?;
+        r.render(&s1)?;
+        assert!(
+            r.damage(&s2).is_none(),
+            "same PushGroup across 3 frames must force full redraw"
+        );
+        assert!(
+            r.damage(&s1).is_none(),
+            "PushGroup present across all 3 frames must force full redraw"
+        );
+        r.render(&s2)?;
+        assert_eq!(r.read()?.2, draw_offscreen(&s2, 100.0, 1.0, false)?.2);
+
+        let plain = Scene::<Plain> {
+            height: 40.0,
+            items: vec![s1.items[0].clone()],
+        };
+        assert!(
+            r.damage(&plain).is_none(),
+            "PushGroup in previous buffers must force full redraw"
+        );
+        Ok(())
+    }
 }

@@ -851,6 +851,15 @@ impl<L: Look> Renderer<L> {
         self.check_device(result)
     }
 
+    pub(crate) fn has_device(&self) -> bool {
+        self.resources.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lose_device(&mut self) {
+        let _ = self.check_device(Err(Error::from(DXGI_ERROR_DEVICE_REMOVED)));
+    }
+
     pub fn wait_frame(&self) {
         if let Some(r) = &self.resources {
             r.wait_frame();
@@ -1409,9 +1418,18 @@ impl<L: Look> DeviceResources<L> {
     }
 
     /// Repair the reused backbuffer and replace every changed pixel of the last frontbuffer.
-    /// Edges, changed clips and morphs retain the full draw.
+    /// Edges, changed clips, groups and morphs retain the full draw.
     fn damage(&self, scene: &Scene<L>) -> Option<Vec<D2D_RECT_F>> {
         let previous = [self.buffers[0].as_ref()?, self.buffers[1].as_ref()?];
+        // Groups transform/fade children in D2D space, where untransformed bounds culling does not apply.
+        if previous
+            .into_iter()
+            .chain([scene])
+            .flat_map(|image| &image.items)
+            .any(|i| matches!(i.kind, Kind::PushGroup { .. }))
+        {
+            return None;
+        }
         let is_struct = |i: &crate::scene::Item<L>| {
             matches!(
                 i.kind,
