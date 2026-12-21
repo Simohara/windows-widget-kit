@@ -6,7 +6,7 @@ use crate::renderer::Renderer;
 use crate::scene::{Look, Scene, TextMeasure};
 pub use crate::shell::Pointer;
 use std::cell::RefCell;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmFlush, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::*;
@@ -43,6 +43,15 @@ impl Waker {
         unsafe {
             let _ = PostMessageW(Some(HWND(self.0 as _)), WM_WAKE, WPARAM(0), LPARAM(0));
         }
+    }
+
+    pub fn is_zoomed(&self) -> bool {
+        let hwnd = HWND(self.0 as _);
+        if hwnd.0.is_null() {
+            return false;
+        }
+        // SAFETY: IsZoomed is a read-only query; an invalid or gone window returns FALSE.
+        unsafe { IsZoomed(hwnd).as_bool() }
     }
 }
 
@@ -196,7 +205,40 @@ struct Window<A: App> {
     registered_hotkeys: Vec<i32>,
     held: bool,
     drew: bool,
+    wake_at: Option<Instant>,
     failed: Option<Error>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WakeAction {
+    Arm(u32),
+    Keep,
+    Disarm,
+}
+
+fn plan_wake(busy: bool, next_wake: Option<f64>, wake_at: &mut Option<Instant>, now: Instant) -> WakeAction {
+    if busy {
+        return if wake_at.take().is_some() {
+            WakeAction::Disarm
+        } else {
+            WakeAction::Keep
+        };
+    }
+    let Some(secs) = next_wake else {
+        return if wake_at.take().is_some() {
+            WakeAction::Disarm
+        } else {
+            WakeAction::Keep
+        };
+    };
+    let ms = (secs * 1000.0).ceil().clamp(16.0, 60_000.0) as u32;
+    let deadline = now + Duration::from_millis(u64::from(ms));
+    if wake_at.is_none_or(|armed| deadline < armed) {
+        *wake_at = Some(deadline);
+        WakeAction::Arm(ms)
+    } else {
+        WakeAction::Keep
+    }
 }
 
 /// Runs `f` on the window's state. None before it exists, and inside another call on it.
@@ -235,8 +277,12 @@ fn draw<A: App>(hwnd: HWND) {
 }
 
 impl<A: App> Window<A> {
+    fn is_animating(&self) -> bool {
+        self.app.animating() || self.overlay_anim.is_some()
+    }
+
     fn needs_draw(&self) -> bool {
-        self.dirty || (!self.drew && (self.app.animating() || self.overlay_anim.is_some()))
+        self.dirty || (!self.drew && self.is_animating())
     }
 
     fn frame(&mut self, hwnd: HWND) -> Result<Vec<Op>> {
@@ -255,8 +301,7 @@ impl<A: App> Window<A> {
         }
         let scale = self.renderer.scale();
         let size = (width as f32 / scale, height as f32 / scale);
-        let animating = self.app.animating() || self.overlay_anim.is_some();
-        if animating && !self.held {
+        if self.is_animating() && !self.held {
             self.renderer.wait_frame();
             self.held = true;
         }
@@ -269,7 +314,7 @@ impl<A: App> Window<A> {
         self.dirty = false;
         self.drew = true;
         if self.shown.as_ref() == Some(&scene) {
-            if self.app.animating() {
+            if self.is_animating() {
                 // SAFETY: waits for the compositor's next frame, instead of one of ours.
                 unsafe {
                     let _ = DwmFlush();
@@ -553,11 +598,27 @@ fn run_ops<A: App>(hwnd: HWND, ops: Vec<Op>) {
                         let _ = ShowWindow(hwnd, SW_RESTORE);
                         let _ = GetWindowRect(hwnd, &mut at);
                     }
-                    with::<A, _>(hwnd, |w| {
-                        (w.panel, w.overlay, w.overlay_anim, w.dirty) = (panel, false, None, true);
+                    let (was_overlay, desired_through) = with::<A, _>(hwnd, |w| {
+                        let was_overlay = w.overlay;
+                        (w.panel, w.overlay, w.overlay_anim, w.saved_overlay, w.dirty) =
+                            (panel, false, None, None, true);
+                        if was_overlay {
+                            w.shown = None;
+                        }
                         w.renderer.set_overlay_fx(1.0, 1.0);
                         w.renderer.set_translucent(panel);
-                    });
+                        (was_overlay, w.desired_through)
+                    })
+                    .unwrap_or((false, false));
+                    let mut strip = WS_EX_NOACTIVATE.0;
+                    if was_overlay && (!panel || !desired_through) {
+                        strip |= THROUGH;
+                    }
+                    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+                    let new_ex = ex & !strip;
+                    if new_ex != ex {
+                        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex as isize);
+                    }
                     let (style, above) = if panel {
                         (PANEL, HWND_TOPMOST)
                     } else {
@@ -572,6 +633,9 @@ fn run_ops<A: App>(hwnd: HWND, ops: Vec<Op>) {
                     );
                     let flags = SWP_FRAMECHANGED | SWP_NOACTIVATE;
                     let _ = SetWindowPos(hwnd, Some(above), x, y, width, height, flags);
+                    if was_overlay && panel && desired_through {
+                        run_ops::<A>(hwnd, vec![Op::Through(true)]);
+                    }
                 }
                 Op::Through(on) => {
                     with::<A, _>(hwnd, |w| w.desired_through = on);
@@ -833,7 +897,10 @@ extern "system" fn wndproc<A: App>(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             WM_TIMER if wp.0 == TIMER_WAKE => {
                 let _ = KillTimer(Some(hwnd), TIMER_WAKE);
-                with::<A, _>(hwnd, |w| w.dirty = true);
+                with::<A, _>(hwnd, |w| {
+                    w.wake_at = None;
+                    w.dirty = true;
+                });
             }
             WM_TIMER if wp.0 == TIMER_THROUGH => pass::<A>(hwnd, true),
             WM_TIMER if wp.0 == TIMER_TOP => {
@@ -1019,6 +1086,7 @@ fn pump<A: App>(
         registered_hotkeys: Vec::new(),
         held: false,
         drew: false,
+        wake_at: None,
         failed: None,
     }));
     // SAFETY: `run` owns the slot and clears this pointer before it goes.
@@ -1032,18 +1100,22 @@ fn pump<A: App>(
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
         let mut msg = MSG::default();
         loop {
-            let busy = client(hwnd).is_some()
-                && with::<A, _>(hwnd, |w| w.dirty || w.app.animating() || w.overlay_anim.is_some()).unwrap_or(false);
-            if !busy {
-                let wake = with::<A, _>(hwnd, |w| w.app.next_wake()).flatten();
-                if let Some(secs) = wake {
-                    let ms = (secs * 1000.0).ceil().clamp(16.0, 60_000.0) as u32;
-                    SetTimer(Some(hwnd), TIMER_WAKE, ms, None);
-                } else {
+            let busy = client(hwnd).is_some() && with::<A, _>(hwnd, |w| w.dirty || w.is_animating()).unwrap_or(false);
+            let action = with::<A, _>(hwnd, |w| {
+                let wake = (!busy).then(|| w.app.next_wake()).flatten();
+                plan_wake(busy, wake, &mut w.wake_at, Instant::now())
+            })
+            .unwrap_or(WakeAction::Keep);
+            match action {
+                WakeAction::Arm(ms) => {
+                    if SetTimer(Some(hwnd), TIMER_WAKE, ms, None) == 0 {
+                        with::<A, _>(hwnd, |w| w.wake_at = None);
+                    }
+                }
+                WakeAction::Disarm => {
                     let _ = KillTimer(Some(hwnd), TIMER_WAKE);
                 }
-            } else {
-                let _ = KillTimer(Some(hwnd), TIMER_WAKE);
+                WakeAction::Keep => {}
             }
             if !busy && GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
                 break;
@@ -1079,6 +1151,13 @@ mod tests {
     use super::*;
     use crate::scene::Face;
     use std::rc::Rc;
+    use std::sync::{Mutex, MutexGuard};
+
+    // Win32 tests share the desktop Z-order, hotkeys, and process-global DPI awareness.
+    static WINDOW_TEST_LOCK: Mutex<()> = Mutex::new(());
+    fn window_test_guard() -> MutexGuard<'static, ()> {
+        WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     #[derive(Clone, PartialEq, Debug)]
     struct Plain;
@@ -1129,6 +1208,7 @@ mod tests {
     /// The last thing asked for closes the window before it is ever shown.
     #[test]
     fn the_client_area_has_the_size_asked_for_with_a_frame_and_without() -> Result<()> {
+        let _guard = window_test_guard();
         let config = Config {
             title: "",
             class: "KitWindowTest",
@@ -1181,6 +1261,7 @@ mod tests {
 
     #[test]
     fn the_mouse_goes_through_a_panel_until_it_has_its_frame_back() -> Result<()> {
+        let _guard = window_test_guard();
         let config = Config {
             title: "",
             class: "KitThroughTest",
@@ -1207,6 +1288,7 @@ mod tests {
 
     #[test]
     fn scale_changes_logical_size_and_scale_factor() -> Result<()> {
+        let _guard = window_test_guard();
         struct ScaleApp(Vec<Op>, Rc<RefCell<Vec<(f32, f32)>>>);
         impl App for ScaleApp {
             type Look = Plain;
@@ -1245,6 +1327,7 @@ mod tests {
 
     #[test]
     fn register_hotkey_reports_status_and_overlay_sets_exstyle() -> Result<()> {
+        let _guard = window_test_guard();
         struct HotkeyOverlayApp {
             step: usize,
             reg: Rc<RefCell<Vec<(i32, bool)>>>,
@@ -1311,6 +1394,7 @@ mod tests {
 
     #[test]
     fn scale_up_clamps_window_to_min_logical_size() -> Result<()> {
+        let _guard = window_test_guard();
         struct ScaleUpApp {
             step: usize,
             sizes: Rc<RefCell<Vec<(f32, f32)>>>,
@@ -1355,21 +1439,26 @@ mod tests {
 
     #[test]
     fn locked_mini_restores_desired_through_after_overlay_round_trip() -> Result<()> {
+        let _guard = window_test_guard();
         struct RoundTripApp {
             step: usize,
+            collapsed_ticks: usize,
             throughs: Rc<RefCell<Vec<bool>>>,
         }
         impl App for RoundTripApp {
             type Look = Plain;
             fn tick(&mut self, _: f64, _: (f32, f32), _: f32) {
                 // SAFETY: reads the styles of this test's own window.
-                let through = unsafe {
+                let ex = unsafe {
                     let Ok(hwnd) = FindWindowW(w!("KitMiniThroughRoundTripTest"), None) else {
                         return;
                     };
-                    (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & THROUGH) == THROUGH
+                    GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32
                 };
-                self.throughs.borrow_mut().push(through);
+                if self.step >= 4 && (ex & WS_EX_NOACTIVATE.0) == 0 {
+                    self.collapsed_ticks += 1;
+                }
+                self.throughs.borrow_mut().push((ex & THROUGH) == THROUGH);
             }
             fn scene(&self) -> Scene<Plain> {
                 Scene {
@@ -1377,24 +1466,30 @@ mod tests {
                     items: Vec::new(),
                 }
             }
+            fn animating(&self) -> bool {
+                self.collapsed_ticks < 2
+            }
             fn is_drag_area(&self, _x: f32, _y: f32) -> bool {
                 true
             }
             fn take_ops(&mut self) -> Vec<Op> {
+                if self.collapsed_ticks >= 2 {
+                    return vec![Op::Quit];
+                }
                 self.step += 1;
                 match self.step {
-                    1 => vec![Op::Panel(260.0, 174.0), Op::Through(true)],
-                    2 => vec![Op::OverlayExpand {
+                    1 => vec![Op::Panel(260.0, 174.0)],
+                    2 => vec![Op::Through(true)],
+                    3 => vec![Op::OverlayExpand {
                         width: 480.0,
                         height: 400.0,
                         from_mini: true,
                     }],
-                    3 => vec![Op::OverlayCollapse {
+                    4 => vec![Op::OverlayCollapse {
                         width: 260.0,
                         height: 174.0,
                         to_mini: true,
                     }],
-                    25 => vec![Op::Quit],
                     _ => Vec::new(),
                 }
             }
@@ -1409,6 +1504,7 @@ mod tests {
         let throughs = Rc::<RefCell<Vec<bool>>>::default();
         run(config, |_| RoundTripApp {
             step: 0,
+            collapsed_ticks: 0,
             throughs: throughs.clone(),
         })?;
         assert_eq!(throughs.borrow().last().copied(), Some(true));
@@ -1417,8 +1513,7 @@ mod tests {
 
     #[test]
     fn held_slot_tracks_early_returns_device_loss_and_morph_wm_size() -> Result<()> {
-        use std::time::Duration;
-
+        let _guard = window_test_guard();
         struct SlotApp {
             animating: bool,
             height: f32,
@@ -1503,6 +1598,7 @@ mod tests {
                 registered_hotkeys: Vec::new(),
                 held: false,
                 drew: false,
+                wake_at: None,
                 failed: None,
             }));
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, &slot as *const _ as isize);
@@ -1675,7 +1771,452 @@ mod tests {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             slot.take();
             let _ = DestroyWindow(hwnd);
+            let mut msg = MSG::default();
+            let _ = PeekMessageW(&mut msg, None, WM_QUIT, WM_QUIT, PM_REMOVE);
             result
         }
+    }
+
+    struct StaticApp;
+    impl App for StaticApp {
+        type Look = Plain;
+        fn tick(&mut self, _: f64, _: (f32, f32), _: f32) {}
+        fn scene(&self) -> Scene<Plain> {
+            Scene {
+                height: 100.0,
+                items: Vec::new(),
+            }
+        }
+    }
+
+    #[test]
+    fn overlay_morph_paces_unchanged_frames_with_dwm_flush() -> Result<()> {
+        let _guard = window_test_guard();
+        let wide: Vec<u16> = "KitMorphFlushTest".encode_utf16().chain(Some(0)).collect();
+        // SAFETY: hidden test-owned window with matching wndproc; GWLP_USERDATA is cleared before drop.
+        unsafe {
+            let instance: HINSTANCE = GetModuleHandleW(None)?.into();
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(wndproc::<StaticApp>),
+                hInstance: instance,
+                lpszClassName: PCWSTR(wide.as_ptr()),
+                ..Default::default()
+            });
+            let hwnd = CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP,
+                PCWSTR(wide.as_ptr()),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                200,
+                120,
+                None,
+                None,
+                Some(instance),
+                None,
+            )?;
+            let config = Config {
+                title: "",
+                class: "KitMorphFlushTest",
+                size: (200.0, 120.0),
+                min: (100.0, 80.0),
+                icon: None,
+            };
+            let renderer = Renderer::plain(hwnd)?;
+            let slot = RefCell::new(Some(Window {
+                app: StaticApp,
+                config,
+                renderer,
+                started: Instant::now(),
+                shown: None,
+                dirty: true,
+                refresh_text: false,
+                tracking: false,
+                panel: false,
+                desired_through: false,
+                overlay: false,
+                overlay_anim: None,
+                saved_overlay: None,
+                registered_hotkeys: Vec::new(),
+                held: false,
+                drew: false,
+                wake_at: None,
+                failed: None,
+            }));
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, &slot as *const _ as isize);
+
+            let result = (|| -> Result<()> {
+                let mut cur = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut cur);
+                {
+                    let mut guard = slot.borrow_mut();
+                    let w = guard.as_mut().ok_or(Error::from(E_POINTER))?;
+                    assert!(w.frame(hwnd)?.is_empty());
+                    assert!(!w.is_animating());
+                    w.overlay_anim = Some(OverlayAnim::Morph {
+                        from: cur,
+                        to: cur,
+                        started: Instant::now(),
+                        duration: 1.0,
+                        collapsing: false,
+                        to_mini: false,
+                        restore_size: (200.0, 120.0),
+                    });
+                    assert!(w.is_animating(), "overlay_anim alone must count as animating");
+                }
+
+                let dwm_active = DwmFlush().is_ok();
+                let t0 = Instant::now();
+                let mut frames = 0usize;
+                while t0.elapsed() < Duration::from_millis(60) {
+                    tick_overlay_anim::<StaticApp>(hwnd);
+                    let mut guard = slot.borrow_mut();
+                    let w = guard.as_mut().ok_or(Error::from(E_POINTER))?;
+                    if w.needs_draw() {
+                        assert!(w.frame(hwnd)?.is_empty());
+                        frames += 1;
+                    }
+                    if !dwm_active && frames >= 3 {
+                        break;
+                    }
+                }
+                if dwm_active {
+                    assert!(
+                        (1..=45).contains(&frames),
+                        "expected VSync-paced morph loop in 60ms, got {frames} frames"
+                    );
+                }
+
+                let mut guard = slot.borrow_mut();
+                let w = guard.as_mut().ok_or(Error::from(E_POINTER))?;
+                w.overlay_anim = None;
+                assert!(!w.is_animating());
+                Ok(())
+            })();
+
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            slot.take();
+            let _ = DestroyWindow(hwnd);
+            let mut msg = MSG::default();
+            let _ = PeekMessageW(&mut msg, None, WM_QUIT, WM_QUIT, PM_REMOVE);
+            result
+        }
+    }
+
+    #[test]
+    fn direct_framed_and_panel_exit_from_overlay_clears_styles_and_saved_state() -> Result<()> {
+        let _guard = window_test_guard();
+        let wide: Vec<u16> = "KitOverlayDirectExitTest".encode_utf16().chain(Some(0)).collect();
+        // SAFETY: hidden test-owned window with matching wndproc; GWLP_USERDATA is cleared before drop.
+        unsafe {
+            let instance: HINSTANCE = GetModuleHandleW(None)?.into();
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(wndproc::<StaticApp>),
+                hInstance: instance,
+                lpszClassName: PCWSTR(wide.as_ptr()),
+                ..Default::default()
+            });
+            let hwnd = CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP,
+                PCWSTR(wide.as_ptr()),
+                w!(""),
+                FRAMED,
+                0,
+                0,
+                300,
+                200,
+                None,
+                None,
+                Some(instance),
+                None,
+            )?;
+            let config = Config {
+                title: "",
+                class: "KitOverlayDirectExitTest",
+                size: (300.0, 200.0),
+                min: (200.0, 150.0),
+                icon: None,
+            };
+            let renderer = Renderer::plain(hwnd)?;
+            let slot = RefCell::new(Some(Window {
+                app: StaticApp,
+                config,
+                renderer,
+                started: Instant::now(),
+                shown: None,
+                dirty: true,
+                refresh_text: false,
+                tracking: false,
+                panel: false,
+                desired_through: false,
+                overlay: false,
+                overlay_anim: None,
+                saved_overlay: None,
+                registered_hotkeys: Vec::new(),
+                held: false,
+                drew: false,
+                wake_at: None,
+                failed: None,
+            }));
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, &slot as *const _ as isize);
+
+            let ex = || GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let overlay_bits = WS_EX_NOACTIVATE.0 | THROUGH;
+
+            // 1. Overlay -> direct Op::Framed clears saved_overlay, WS_EX_NOACTIVATE, THROUGH.
+            run_ops::<StaticApp>(
+                hwnd,
+                vec![Op::OverlayExpand {
+                    width: 320.0,
+                    height: 220.0,
+                    from_mini: false,
+                }],
+            );
+            assert_eq!(ex() & overlay_bits, overlay_bits);
+            assert!(with::<StaticApp, _>(hwnd, |w| w.overlay && w.saved_overlay.is_some()) == Some(true));
+
+            run_ops::<StaticApp>(hwnd, vec![Op::Framed(280.0, 180.0)]);
+            let style = ex();
+            assert_eq!(style & WS_EX_NOACTIVATE.0, 0, "Op::Framed must strip WS_EX_NOACTIVATE");
+            assert_eq!(style & THROUGH, 0, "Op::Framed must strip THROUGH");
+            assert!(
+                with::<StaticApp, _>(hwnd, |w| {
+                    !w.overlay && w.overlay_anim.is_none() && w.saved_overlay.is_none()
+                }) == Some(true)
+            );
+
+            // 2. Overlay (desired_through == false) -> direct Op::Panel strips WS_EX_NOACTIVATE and THROUGH.
+            run_ops::<StaticApp>(
+                hwnd,
+                vec![Op::OverlayExpand {
+                    width: 320.0,
+                    height: 220.0,
+                    from_mini: false,
+                }],
+            );
+            assert_eq!(ex() & overlay_bits, overlay_bits);
+            run_ops::<StaticApp>(hwnd, vec![Op::Panel(220.0, 140.0)]);
+            let style = ex();
+            assert_eq!(style & WS_EX_NOACTIVATE.0, 0, "Op::Panel must strip WS_EX_NOACTIVATE");
+            assert_eq!(style & THROUGH, 0, "Op::Panel without desired_through must strip THROUGH");
+            assert!(
+                with::<StaticApp, _>(hwnd, |w| {
+                    w.panel && !w.overlay && w.overlay_anim.is_none() && w.saved_overlay.is_none()
+                }) == Some(true)
+            );
+
+            // 3. Locked panel (desired_through == true) -> Overlay -> direct Op::Panel strips WS_EX_NOACTIVATE
+            //    but preserves THROUGH and clears saved_overlay.
+            run_ops::<StaticApp>(hwnd, vec![Op::Through(true)]);
+            run_ops::<StaticApp>(
+                hwnd,
+                vec![Op::OverlayExpand {
+                    width: 320.0,
+                    height: 220.0,
+                    from_mini: true,
+                }],
+            );
+            run_ops::<StaticApp>(hwnd, vec![Op::Panel(220.0, 140.0)]);
+            let style = ex();
+            assert_eq!(style & WS_EX_NOACTIVATE.0, 0, "Op::Panel must strip WS_EX_NOACTIVATE");
+            assert_eq!(style & THROUGH, THROUGH, "Op::Panel with desired_through keeps THROUGH");
+            assert!(
+                with::<StaticApp, _>(hwnd, |w| !w.overlay && w.saved_overlay.is_none() && w.desired_through)
+                    == Some(true)
+            );
+            run_ops::<StaticApp>(hwnd, vec![Op::Through(false)]);
+
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            slot.take();
+            let _ = DestroyWindow(hwnd);
+            let mut msg = MSG::default();
+            let _ = PeekMessageW(&mut msg, None, WM_QUIT, WM_QUIT, PM_REMOVE);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn plan_wake_preserves_armed_deadline_and_allows_earlier_or_disarm() {
+        let t0 = Instant::now();
+        let mut wake_at = None;
+
+        // First request arms the timer.
+        assert_eq!(plan_wake(false, Some(0.5), &mut wake_at, t0), WakeAction::Arm(500));
+        assert_eq!(wake_at, Some(t0 + Duration::from_millis(500)));
+
+        // Repeated idle wake (e.g. TIMER_THROUGH every 50ms) must NOT reset the armed deadline.
+        let t1 = t0 + Duration::from_millis(50);
+        assert_eq!(plan_wake(false, Some(0.5), &mut wake_at, t1), WakeAction::Keep);
+        assert_eq!(wake_at, Some(t0 + Duration::from_millis(500)));
+
+        // Equal deadline also keeps the existing timer.
+        let t2 = t0 + Duration::from_millis(100);
+        assert_eq!(plan_wake(false, Some(0.4), &mut wake_at, t2), WakeAction::Keep);
+        assert_eq!(wake_at, Some(t0 + Duration::from_millis(500)));
+
+        // Strictly earlier deadline re-arms to the shorter wait.
+        assert_eq!(plan_wake(false, Some(0.1), &mut wake_at, t2), WakeAction::Arm(100));
+        assert_eq!(wake_at, Some(t2 + Duration::from_millis(100)));
+
+        // Busy disarms once and clears wake_at; subsequent busy passes are no-ops.
+        assert_eq!(plan_wake(true, Some(0.1), &mut wake_at, t2), WakeAction::Disarm);
+        assert_eq!(wake_at, None);
+        assert_eq!(plan_wake(true, Some(0.1), &mut wake_at, t2), WakeAction::Keep);
+
+        // Returning None when idle disarms and clears wake_at.
+        assert_eq!(plan_wake(false, Some(0.25), &mut wake_at, t2), WakeAction::Arm(250));
+        assert_eq!(plan_wake(false, None, &mut wake_at, t2), WakeAction::Disarm);
+        assert_eq!(wake_at, None);
+        assert_eq!(plan_wake(false, None, &mut wake_at, t2), WakeAction::Keep);
+    }
+
+    #[test]
+    fn wake_timer_fires_on_locked_panel_despite_through_timer() -> Result<()> {
+        let _guard = window_test_guard();
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct WakeApp {
+            step: usize,
+            armed_at: Option<f64>,
+            done: Arc<AtomicBool>,
+            woke: Rc<RefCell<bool>>,
+            quit: bool,
+        }
+        impl App for WakeApp {
+            type Look = Plain;
+            fn tick(&mut self, now: f64, _: (f32, f32), _: f32) {
+                if self.step >= 1 {
+                    match self.armed_at {
+                        None => self.armed_at = Some(now),
+                        Some(t0) if now - t0 >= 0.12 => {
+                            *self.woke.borrow_mut() = true;
+                            self.done.store(true, Ordering::Relaxed);
+                            self.quit = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            fn scene(&self) -> Scene<Plain> {
+                Scene {
+                    height: 60.0,
+                    items: Vec::new(),
+                }
+            }
+            fn next_wake(&self) -> Option<f64> {
+                (self.armed_at.is_some() && !self.quit).then_some(0.16)
+            }
+            fn woken(&mut self) {
+                self.quit = true;
+            }
+            fn take_ops(&mut self) -> Vec<Op> {
+                if self.quit {
+                    return vec![Op::Quit];
+                }
+                if self.step == 0 {
+                    self.step = 1;
+                    return vec![Op::Panel(120.0, 60.0), Op::Through(true)];
+                }
+                Vec::new()
+            }
+        }
+
+        let config = Config {
+            title: "",
+            class: "KitWakeTimerThroughTest",
+            size: (200.0, 120.0),
+            min: (100.0, 80.0),
+            icon: None,
+        };
+        let done = Arc::new(AtomicBool::new(false));
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let woke = Rc::new(RefCell::new(false));
+        run(config, |start| {
+            let done_w = done.clone();
+            let timed_out_w = timed_out.clone();
+            let waker = start.waker;
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(1500));
+                if !done_w.load(Ordering::Relaxed) {
+                    timed_out_w.store(true, Ordering::Relaxed);
+                    waker.wake();
+                }
+            });
+            WakeApp {
+                step: 0,
+                armed_at: None,
+                done: done.clone(),
+                woke: woke.clone(),
+                quit: false,
+            }
+        })?;
+        assert!(
+            *woke.borrow() && !timed_out.load(Ordering::Relaxed),
+            "TIMER_WAKE was starved by TIMER_THROUGH"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn waker_is_zoomed_tracks_null_normal_and_maximized_window() -> Result<()> {
+        let _guard = window_test_guard();
+        extern "system" fn def_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            // SAFETY: delegates directly to DefWindowProcW for this test window.
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        assert!(!Waker(0).is_zoomed());
+        let wide: Vec<u16> = "KitWakerZoomedTest".encode_utf16().chain(Some(0)).collect();
+        // SAFETY: test-owned hidden windows with standard DefWindowProcW, destroyed before return.
+        unsafe {
+            let instance: HINSTANCE = GetModuleHandleW(None)?.into();
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(def_proc),
+                hInstance: instance,
+                lpszClassName: PCWSTR(wide.as_ptr()),
+                ..Default::default()
+            });
+            let normal = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(wide.as_ptr()),
+                w!(""),
+                FRAMED,
+                0,
+                0,
+                300,
+                200,
+                None,
+                None,
+                Some(instance),
+                None,
+            )?;
+            let maximized = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(wide.as_ptr()),
+                w!(""),
+                WINDOW_STYLE(FRAMED.0 | WS_MAXIMIZE.0),
+                0,
+                0,
+                300,
+                200,
+                None,
+                None,
+                Some(instance),
+                None,
+            )?;
+            let w_normal = Waker(normal.0 as isize);
+            let w_max = Waker(maximized.0 as isize);
+            let normal_zoomed = w_normal.is_zoomed();
+            let max_zoomed = w_max.is_zoomed();
+            let _ = DestroyWindow(normal);
+            let _ = DestroyWindow(maximized);
+            let destroyed_zoomed = w_max.is_zoomed();
+
+            assert!(!normal_zoomed);
+            assert!(max_zoomed);
+            assert!(!destroyed_zoomed);
+        }
+        Ok(())
     }
 }
