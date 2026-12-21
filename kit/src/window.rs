@@ -82,7 +82,8 @@ pub enum Op {
     },
     /// Unregister a global hotkey.
     UnregisterHotKey(i32),
-    /// Expand into a topmost, non-activating, click-through overlay.
+    /// Expand into a topmost, non-activating overlay. The mouse goes through it or not as `Through` was last set, and
+    /// `Through` still works while it is open; the panel it collapses to takes the setting as it is then.
     OverlayExpand {
         width: f32,
         height: f32,
@@ -157,7 +158,8 @@ const TIMER_TOP: usize = 4;
 const TIMER_WAKE: usize = 5;
 /// Other processes' windows get the mouse only with both.
 const THROUGH: u32 = WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0;
-const OVERLAY_EX: u32 = WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0;
+/// The overlay's own styles; whether the mouse goes through it is `Op::Through`'s, as for a panel.
+const OVERLAY_EX: u32 = WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0;
 const FRAMED: WINDOW_STYLE = WS_OVERLAPPEDWINDOW;
 const PANEL: WINDOW_STYLE = WINDOW_STYLE(WS_POPUP.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
 
@@ -187,7 +189,6 @@ struct SavedOverlay {
     screen_rect: RECT,
     was_iconic: bool,
     was_maximized: bool,
-    was_through: bool,
 }
 
 struct Window<A: App> {
@@ -429,9 +430,10 @@ fn finish_overlay_collapse<A: App>(hwnd: HWND, to_mini: bool, restore_size: (f32
                     let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
                 }
             }
-            if s.was_through {
-                run_ops::<A>(hwnd, vec![Op::Through(true)]);
-            }
+        }
+        // as it is now, not as it was on the way in: `Op::Through` may have come while the overlay was open
+        if with::<A, _>(hwnd, |w| w.desired_through) == Some(true) {
+            run_ops::<A>(hwnd, vec![Op::Through(true)]);
         }
     } else {
         run_ops::<A>(hwnd, vec![Op::Framed(restore_size.0, restore_size.1)]);
@@ -705,10 +707,8 @@ fn run_ops<A: App>(hwnd: HWND, ops: Vec<Op>) {
                     height,
                     from_mini,
                 } => {
-                    let _ = KillTimer(Some(hwnd), TIMER_THROUGH);
-                    let _ = KillTimer(Some(hwnd), TIMER_TOP);
                     let already_saved = with::<A, _>(hwnd, |w| w.saved_overlay).flatten();
-                    let was_through = with::<A, _>(hwnd, |w| w.desired_through).unwrap_or(false);
+                    let through = with::<A, _>(hwnd, |w| w.desired_through).unwrap_or(false);
                     let was_iconic = IsIconic(hwnd).as_bool();
                     let mut placement = WINDOWPLACEMENT {
                         length: size_of::<WINDOWPLACEMENT>() as u32,
@@ -725,7 +725,6 @@ fn run_ops<A: App>(hwnd: HWND, ops: Vec<Op>) {
                         screen_rect: at,
                         was_iconic,
                         was_maximized,
-                        was_through,
                     });
                     let (tw, th, work) = outer(hwnd, PANEL, (width, height), ui_scale);
                     let to_rect = clamp_rect(at.left, at.top, tw, th, work);
@@ -733,6 +732,8 @@ fn run_ops<A: App>(hwnd: HWND, ops: Vec<Op>) {
                     SetWindowLongPtrW(hwnd, GWL_STYLE, (PANEL.0 | visible) as isize);
                     let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 | OVERLAY_EX;
                     SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex as isize);
+                    // locked or not as the panel was: the timers of `Op::Through(true)` go on, so what answers still does
+                    pass::<A>(hwnd, through);
                     with::<A, _>(hwnd, |w| {
                         w.panel = true;
                         w.overlay = true;
@@ -1517,6 +1518,134 @@ mod tests {
         Ok(())
     }
 
+    /// The overlay follows `Op::Through`: (overlay, through) of every tick, and of the panel it collapses to.
+    fn overlay_through_samples(
+        class: PCWSTR,
+        name: &'static str,
+        script: fn(usize) -> Vec<Op>,
+    ) -> Result<Vec<(bool, bool)>> {
+        struct LockApp {
+            class: PCWSTR,
+            script: fn(usize) -> Vec<Op>,
+            step: usize,
+            collapsed_ticks: usize,
+            seen: Rc<RefCell<Vec<(bool, bool)>>>,
+        }
+        impl App for LockApp {
+            type Look = Plain;
+            fn tick(&mut self, _: f64, _: (f32, f32), _: f32) {
+                // SAFETY: reads the styles of this test's own window.
+                let ex = unsafe {
+                    let Ok(hwnd) = FindWindowW(self.class, None) else {
+                        return;
+                    };
+                    GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32
+                };
+                let overlay = (ex & WS_EX_NOACTIVATE.0) != 0;
+                // the script is over once a step has nothing to do
+                if !overlay && self.step > 0 && (self.script)(self.step).is_empty() {
+                    self.collapsed_ticks += 1;
+                }
+                self.seen.borrow_mut().push((overlay, (ex & THROUGH) == THROUGH));
+            }
+            fn scene(&self) -> Scene<Plain> {
+                Scene {
+                    height: 0.0,
+                    items: Vec::new(),
+                }
+            }
+            fn animating(&self) -> bool {
+                true
+            }
+            fn is_drag_area(&self, _x: f32, _y: f32) -> bool {
+                true
+            }
+            fn take_ops(&mut self) -> Vec<Op> {
+                if self.collapsed_ticks >= 2 {
+                    return vec![Op::Quit];
+                }
+                self.step += 1;
+                (self.script)(self.step)
+            }
+        }
+        let config = Config {
+            title: "",
+            class: name,
+            size: (480.0, 400.0),
+            min: (480.0, 400.0),
+            icon: None,
+        };
+        let seen = Rc::<RefCell<Vec<(bool, bool)>>>::default();
+        run(config, |_| LockApp {
+            class,
+            script,
+            step: 0,
+            collapsed_ticks: 0,
+            seen: seen.clone(),
+        })?;
+        Ok(seen.take())
+    }
+
+    #[test]
+    fn overlay_from_an_unlocked_panel_answers_the_mouse() -> Result<()> {
+        let _guard = window_test_guard();
+        let seen = overlay_through_samples(
+            w!("KitOverlayUnlockedTest"),
+            "KitOverlayUnlockedTest",
+            |step| match step {
+                1 => vec![Op::Panel(260.0, 174.0)],
+                2 => vec![Op::OverlayExpand {
+                    width: 480.0,
+                    height: 400.0,
+                    from_mini: true,
+                }],
+                3..=5 => vec![Op::Through(false)], // a few frames in the overlay
+                6 => vec![Op::OverlayCollapse {
+                    width: 260.0,
+                    height: 174.0,
+                    to_mini: true,
+                }],
+                _ => Vec::new(),
+            },
+        )?;
+        assert!(
+            seen.iter().any(|&(overlay, _)| overlay),
+            "the overlay was never on show"
+        );
+        assert!(
+            seen.iter().all(|&(_, through)| !through),
+            "an unlocked overlay let the mouse through"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unlocking_in_the_overlay_stays_unlocked_in_the_panel() -> Result<()> {
+        let _guard = window_test_guard();
+        let seen = overlay_through_samples(w!("KitOverlayUnlockTest"), "KitOverlayUnlockTest", |step| match step {
+            1 => vec![Op::Panel(260.0, 174.0)],
+            2 => vec![Op::Through(true)],
+            3 => vec![Op::OverlayExpand {
+                width: 480.0,
+                height: 400.0,
+                from_mini: true,
+            }],
+            4 => vec![Op::Through(false)],
+            5 => vec![Op::OverlayCollapse {
+                width: 260.0,
+                height: 174.0,
+                to_mini: true,
+            }],
+            _ => Vec::new(),
+        })?;
+        assert_eq!(
+            seen.last().copied(),
+            Some((false, false)),
+            "the panel was locked again after the overlay"
+        );
+        Ok(())
+    }
+
     #[test]
     fn held_slot_tracks_early_returns_device_loss_and_morph_wm_size() -> Result<()> {
         let _guard = window_test_guard();
@@ -1979,7 +2108,8 @@ mod tests {
                     from_mini: false,
                 }],
             );
-            assert_eq!(ex() & overlay_bits, overlay_bits);
+            // not locked: the overlay answers the mouse
+            assert_eq!(ex() & overlay_bits, WS_EX_NOACTIVATE.0);
             assert!(with::<StaticApp, _>(hwnd, |w| w.overlay && w.saved_overlay.is_some()) == Some(true));
 
             run_ops::<StaticApp>(hwnd, vec![Op::Framed(280.0, 180.0)]);
@@ -2001,7 +2131,7 @@ mod tests {
                     from_mini: false,
                 }],
             );
-            assert_eq!(ex() & overlay_bits, overlay_bits);
+            assert_eq!(ex() & overlay_bits, WS_EX_NOACTIVATE.0);
             run_ops::<StaticApp>(hwnd, vec![Op::Panel(220.0, 140.0)]);
             let style = ex();
             assert_eq!(style & WS_EX_NOACTIVATE.0, 0, "Op::Panel must strip WS_EX_NOACTIVATE");
