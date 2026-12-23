@@ -116,6 +116,8 @@ pub trait App {
     }
     fn woken(&mut self) {}
     fn pointer(&mut self, _kind: Pointer, _x: f32, _y: f32) {}
+    /// The right button let go over the window (`WM_RBUTTONUP`); on a panel's drag area it is not reported.
+    fn right_click(&mut self, _x: f32, _y: f32) {}
     /// `notches` of the wheel, positive away from the user.
     fn wheel(&mut self, _x: f32, _y: f32, _notches: f32) {}
     /// True over something that can be clicked: the cursor is a hand.
@@ -956,6 +958,10 @@ extern "system" fn wndproc<A: App>(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 let _ = ReleaseCapture();
                 pointer(Pointer::Up);
             }
+            WM_RBUTTONUP => tell::<A>(hwnd, |w| {
+                let (x, y) = dip(point(), w);
+                w.app.right_click(x, y);
+            }),
             WM_MOUSEWHEEL => {
                 let p = on_screen();
                 tell::<A>(hwnd, |w| {
@@ -2353,6 +2359,61 @@ mod tests {
             assert!(max_zoomed);
             assert!(!destroyed_zoomed);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn the_right_button_let_go_is_told_in_dips() -> Result<()> {
+        let _guard = window_test_guard();
+        struct RightApp {
+            scale: f32,
+            told: Rc<RefCell<Vec<(i32, i32)>>>,
+            quit: bool,
+        }
+        impl App for RightApp {
+            type Look = Plain;
+            fn tick(&mut self, _: f64, _: (f32, f32), scale: f32) {
+                self.scale = scale;
+            }
+            fn scene(&self) -> Scene<Plain> {
+                Scene {
+                    height: 60.0,
+                    items: Vec::new(),
+                }
+            }
+            fn right_click(&mut self, x: f32, y: f32) {
+                let px = |v: f32| (v * self.scale).round() as i32;
+                self.told.borrow_mut().push((px(x), px(y)));
+            }
+            fn woken(&mut self) {
+                self.quit = true;
+            }
+            fn take_ops(&mut self) -> Vec<Op> {
+                if self.quit { vec![Op::Quit] } else { Vec::new() }
+            }
+        }
+        let config = Config {
+            title: "",
+            class: "KitRightClickTest",
+            size: (200.0, 120.0),
+            min: (100.0, 80.0),
+            icon: None,
+        };
+        let told = Rc::new(RefCell::new(Vec::new()));
+        run(config, |start| {
+            // SAFETY: posts to our own window, which is there until `run` returns; the wake after it ends the test.
+            unsafe {
+                let hwnd = HWND(start.waker.0 as *mut _);
+                let _ = PostMessageW(Some(hwnd), WM_RBUTTONUP, WPARAM(0), LPARAM(37 | (21 << 16)));
+            }
+            start.waker.wake();
+            RightApp {
+                scale: 1.0,
+                told: told.clone(),
+                quit: false,
+            }
+        })?;
+        assert_eq!(*told.borrow(), [(37, 21)]);
         Ok(())
     }
 
