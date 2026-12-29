@@ -1,4 +1,4 @@
-//! Renderer: draws a [`Scene`] with Direct2D and DirectWrite into a DirectComposition swap chain on WARP.
+//! Renderer: draws a [`Scene`] with Direct2D and DirectWrite into a DirectComposition swap chain with WARP fallback.
 //!
 //! It decides nothing about the interface: every position, colour, size and string comes from the draw
 //! list. What it adds on its own is what the widget model cannot draw: the placement of the scene box
@@ -593,7 +593,31 @@ fn path_geometry(d2d: &ID2D1Factory1, data: &str) -> Result<ID2D1PathGeometry1> 
 
 // ---------- renderer ----------
 
+thread_local! {
+    static HARDWARE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Prefer hardware on this UI thread (default). Call before creating windows to restore a
+/// saved preference. Existing windows switch through the device recovery path on their next draw.
+/// Off-screen bitmaps always use WARP.
+pub fn set_hardware_acceleration(enabled: bool) {
+    HARDWARE.set(enabled);
+}
+
+/// The requested mode, even when the driver was unavailable.
+pub fn hardware_acceleration() -> bool {
+    HARDWARE.get()
+}
+
+fn with_driver<T>(enabled: bool, mut create: impl FnMut(D3D_DRIVER_TYPE) -> Result<T>) -> Result<T> {
+    if enabled && let Ok(device) = create(D3D_DRIVER_TYPE_HARDWARE) {
+        return Ok(device);
+    }
+    create(D3D_DRIVER_TYPE_WARP)
+}
+
 pub struct Renderer<L: Look> {
+    hardware_requested: bool,
     config: Config,
     /// See `Renderer::plain`.
     plain: bool,
@@ -609,6 +633,7 @@ pub struct Renderer<L: Look> {
 
 /// Only device-bound objects are discarded on device loss; the widget keeps its font measurer.
 struct DeviceResources<L: Look> {
+    hardware: bool,
     config: Config,
     plain: bool,
     /// Pixel size of the swap chain.
@@ -737,6 +762,7 @@ impl<L: Look> Renderer<L> {
         // SAFETY: queries on the caller's live window.
         let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
         Ok(Self {
+            hardware_requested: hardware_acceleration(),
             config,
             plain,
             translucent: false,
@@ -787,8 +813,20 @@ impl<L: Look> Renderer<L> {
         }
     }
 
+    /// Whether the current device actually uses the GPU.
+    pub fn is_hardware_accelerated(&self) -> bool {
+        self.resources.as_ref().is_some_and(|r| r.hardware)
+    }
+
     /// Run before waiting for a frame: a replaced swap chain needs its own frame slot.
+    /// A mode change, like device loss, returns false once so callers invalidate the presented scene.
     pub fn prepare(&mut self, hwnd: HWND, refresh_text: bool) -> Result<bool> {
+        let requested = hardware_acceleration();
+        if self.hardware_requested != requested {
+            self.hardware_requested = requested;
+            self.resources = None;
+            return Ok(false);
+        }
         let result = (|| {
             if self.resources.is_none() {
                 let mut resources =
@@ -915,18 +953,15 @@ impl<L: Look> DeviceResources<L> {
     fn new(hwnd: HWND, fonts: Fonts, config: Config, plain: bool, ui_scale: f32) -> Result<Self> {
         // SAFETY: read-only query on the caller's live window.
         let scale = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 * ui_scale / 96.0;
-        Self::build(
-            Some(hwnd),
-            fonts,
-            config,
-            plain,
-            pixel_size(hwnd, config, plain, scale),
-            scale,
-        )
+        let size = pixel_size(hwnd, config, plain, scale);
+        // Retry the whole device setup, including DirectComposition, not just D3D11CreateDevice.
+        with_driver(hardware_acceleration(), |driver| {
+            Self::build(Some((hwnd, driver)), fonts.clone(), config, plain, size, scale)
+        })
     }
 
     fn build(
-        hwnd: Option<HWND>,
+        window: Option<(HWND, D3D_DRIVER_TYPE)>,
         fonts: Fonts,
         config: Config,
         plain: bool,
@@ -936,11 +971,12 @@ impl<L: Look> DeviceResources<L> {
         // SAFETY: device setup; every pointer passed is a live local.
         unsafe {
             let dpi = scale * 96.0;
-            // WARP only: a hardware device costs about 50 MB more private memory (the display driver).
+            let hwnd = window.map(|(hwnd, _)| hwnd);
+            let driver = window.map_or(D3D_DRIVER_TYPE_WARP, |(_, driver)| driver);
             let mut d3d = None;
             D3D11CreateDevice(
                 None,
-                D3D_DRIVER_TYPE_WARP,
+                driver,
                 HMODULE::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 None,
@@ -1024,6 +1060,7 @@ impl<L: Look> DeviceResources<L> {
                 None,
             )?;
             let mut resources = Self {
+                hardware: driver == D3D_DRIVER_TYPE_HARDWARE,
                 config,
                 plain,
                 size: (width, height),

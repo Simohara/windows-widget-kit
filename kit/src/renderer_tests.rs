@@ -50,6 +50,78 @@ mod recovery_tests {
     };
 
     #[test]
+    fn hardware_is_default_and_failed_setup_retries_only_once_on_warp() {
+        assert!(hardware_acceleration());
+        let mut tried = Vec::new();
+        let result = with_driver(true, |driver| {
+            tried.push(driver);
+            if driver == D3D_DRIVER_TYPE_HARDWARE {
+                Err(Error::from(E_FAIL))
+            } else {
+                Ok(42)
+            }
+        });
+        assert_eq!(result.ok(), Some(42));
+        assert_eq!(tried, [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP]);
+        tried.clear();
+        let failed: Result<()> = with_driver(false, |driver| {
+            tried.push(driver);
+            Err(Error::from(E_INVALIDARG))
+        });
+        assert_eq!(tried, [D3D_DRIVER_TYPE_WARP]);
+        assert_eq!(failed.err().map(|e| e.code()), Some(E_INVALIDARG));
+    }
+
+    #[test]
+    fn live_switch_recreates_the_window_device_but_keeps_the_scale() -> Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        // SAFETY: this test owns the hidden window and drops the renderer before destroying it.
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                220,
+                140,
+                None,
+                None,
+                None,
+                None,
+            )?;
+            let result = (|| -> Result<()> {
+                let mut r = Renderer::<Plain>::plain(hwnd)?;
+                let available = r.is_hardware_accelerated();
+                println!("default hardware = {available}");
+                r.set_ui_scale(1.1);
+                r.set_translucent(true);
+                for enable in [false, true] {
+                    set_hardware_acceleration(enable);
+                    assert!(!r.prepare(hwnd, false)?);
+                    assert!(r.prepare(hwnd, false)?);
+                    assert_eq!(r.is_hardware_accelerated(), enable && available);
+                    assert_eq!(r.ui_scale(), 1.1);
+                    assert!(r.render(&Scene {
+                        height: 120.,
+                        items: Vec::new()
+                    })?);
+                    set_hardware_acceleration(enable);
+                    assert!(r.prepare(hwnd, false)?);
+                    r.lose_device();
+                    assert!(r.prepare(hwnd, false)?);
+                    assert_eq!(r.is_hardware_accelerated(), enable && available);
+                }
+                Ok(())
+            })();
+            set_hardware_acceleration(true);
+            DestroyWindow(hwnd)?;
+            result
+        }
+    }
+
+    #[test]
     fn rebuilds_resources_after_each_device_loss_and_resizes_the_backbuffer() -> Result<()> {
         use windows::Win32::UI::WindowsAndMessaging::*;
         // SAFETY: a hidden test-owned window, destroyed after all rendering resources are released.

@@ -10,7 +10,7 @@ Suppose you want a small clock, countdown, counter, or status light open on the 
 
 How `kit` solves each part:
 
-- Footprint: WARP software rendering builds one exe without a runtime. The `hello` exe is 255 KB; Cope Clock (above, showing today's pay by the second) takes 13 to 17 MB in Task Manager.
+- Rendering. Windows prefer Direct3D 11 hardware acceleration and fall back to WARP on initialization failure. Call `kit::renderer::set_hardware_acceleration(false)` on the UI thread to force software rendering. See the [rendering guide](docs/开发手册.md#硬件加速).
 - Small text: uses the monitor's colour sub-pixel ClearType settings, matching Chromium and Windows side by side.
 - Motion: easing matches GSAP 3.15.1 within 1e-9 so values from `hello/proto/index.html` carry over, with Pop, Shake, Pulse, Fade, and Press effects. Bottom-fixed per-frame window resizing does not flicker.
 - Plumbing: redraws only changes, stops when hidden or locked, and builds in tray menu, single instance, autostart, DPI/monitor handling, IME, atomic settings writes, and plain-data `Scene` frames for windowless unit tests.
