@@ -178,11 +178,19 @@ impl LayoutCache {
         h.finish()
     }
 
-    fn get(&mut self, hash: u64, text: &str, font: FontKey, size: f32, weight: u16, style: TextStyle) -> Option<(IDWriteTextLayout, f32, f32)> {
+    fn get(
+        &mut self,
+        hash: u64,
+        text: &str,
+        font: FontKey,
+        size: f32,
+        weight: u16,
+        style: TextStyle,
+    ) -> Option<(IDWriteTextLayout, f32, f32)> {
         let bucket = self.buckets.get_mut(&hash)?;
-        let entry = bucket.iter_mut().find(|c| {
-            c.text == text && c.font == font && c.size == size && c.weight == weight && c.style == style
-        })?;
+        let entry = bucket
+            .iter_mut()
+            .find(|c| c.text == text && c.font == font && c.size == size && c.weight == weight && c.style == style)?;
         self.clock = self.clock.wrapping_add(1);
         entry.stamp = self.clock;
         Some((entry.layout.clone(), entry.width, entry.baseline))
@@ -203,11 +211,7 @@ impl LayoutCache {
         if self.count <= keep {
             return;
         }
-        let mut stamps: Vec<u64> = self
-            .buckets
-            .values()
-            .flat_map(|b| b.iter().map(|e| e.stamp))
-            .collect();
+        let mut stamps: Vec<u64> = self.buckets.values().flat_map(|b| b.iter().map(|e| e.stamp)).collect();
         let drop_n = stamps.len().saturating_sub(keep);
         if drop_n == 0 {
             return;
@@ -1565,7 +1569,11 @@ impl<L: Look> DeviceResources<L> {
         };
         for before in previous {
             if before.height != scene.height
-                || !before.items.iter().filter(|i| is_struct(i)).eq(scene.items.iter().filter(|i| is_struct(i)))
+                || !before
+                    .items
+                    .iter()
+                    .filter(|i| is_struct(i))
+                    .eq(scene.items.iter().filter(|i| is_struct(i)))
             {
                 return None;
             }
@@ -1841,7 +1849,9 @@ impl<L: Look> DeviceResources<L> {
                     ..
                 } => {
                     let style = style_of(kind);
-                    let Some((layout, width, line_baseline)) = self.fonts.layout(text, L::face(*font), *size, *weight, style)? else {
+                    let Some((layout, width, line_baseline)) =
+                        self.fonts.layout(text, L::face(*font), *size, *weight, style)?
+                    else {
                         return Ok(());
                     };
                     // A second font in the line can make the layout's own line taller, so the layout is
