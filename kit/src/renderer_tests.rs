@@ -121,6 +121,47 @@ mod recovery_tests {
         }
     }
 
+    /// The font is a system one read from its file: what counts is that a family is found only once its file is added,
+    /// in fonts made before that too, and that a window then draws again.
+    #[test]
+    fn a_font_added_while_running_is_found_and_has_the_window_draw_again() -> Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        assert!(add_font_file(Path::new("no-such-font.ttf")).is_err());
+        let fonts = Fonts::new(&[])?;
+        let own = |family: &HSTRING| fonts.collection(PCWSTR(family.as_ptr())).map(|c| c != fonts.system);
+        let family = HSTRING::from("Consolas");
+        assert!(!own(&family)?);
+        // SAFETY: this test owns the hidden window and drops the renderer before destroying it.
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                220,
+                140,
+                None,
+                None,
+                None,
+                None,
+            )?;
+            let result = (|| -> Result<()> {
+                let mut r = Renderer::<Plain>::plain(hwnd)?;
+                assert!(r.prepare(hwnd, false)?);
+                add_font_file(Path::new(r"C:\Windows\Fonts\consola.ttf"))?;
+                assert!(own(&family)?);
+                assert!(!own(&HSTRING::from("Microsoft YaHei UI"))?);
+                assert!(!r.prepare(hwnd, false)?);
+                assert!(r.prepare(hwnd, false)?);
+                Ok(())
+            })();
+            DestroyWindow(hwnd)?;
+            result
+        }
+    }
+
     #[test]
     fn rebuilds_resources_after_each_device_loss_and_resizes_the_backbuffer() -> Result<()> {
         use windows::Win32::UI::WindowsAndMessaging::*;

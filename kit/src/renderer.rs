@@ -11,6 +11,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::mem::ManuallyDrop;
+use std::path::Path;
 use std::rc::Rc;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -236,6 +237,27 @@ struct TextLayout {
     stamp: u64,
 }
 
+thread_local! {
+    /// A collection for each font file added on this UI thread, in the order they came; never released, as the thread
+    /// may end after DirectWrite has.
+    static ADDED: RefCell<Vec<&'static IDWriteFontCollection1>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Adds the font file at `path` to what the windows of this UI thread draw with, and has them draw again. From
+/// then on a [`Face`] may name its family. A face that named it before keeps what it was given then: have `Look::face`
+/// name it only once this has returned `Ok`. The file stays mapped for as long as the program runs.
+pub fn add_font_file(path: &Path) -> Result<()> {
+    // SAFETY: DirectWrite factory calls with valid arguments; the path buffer outlives the call that reads it.
+    let collection = unsafe {
+        let dw: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+        let builder = dw.CreateFontSetBuilder()?;
+        builder.AddFontFile(&dw.CreateFontFileReference(&HSTRING::from(path), None)?)?;
+        dw.CreateFontCollectionFromFontSet(&builder.CreateFontSet()?)?
+    };
+    ADDED.with_borrow_mut(|a| a.push(Box::leak(Box::new(collection))));
+    Ok(())
+}
+
 struct FontLoader(IDWriteFactory5, IDWriteInMemoryFontFileLoader);
 
 impl Drop for FontLoader {
@@ -333,13 +355,20 @@ impl Fonts {
         )
     }
 
-    fn collection(&self, family: PCWSTR) -> Result<&IDWriteFontCollection1> {
-        let (mut index, mut exists) = (0, BOOL(0));
-        // SAFETY: Read-only lookup in our live collection with local out-parameters.
-        unsafe {
-            self.embedded.FindFamilyName(family, &mut index, &mut exists)?;
+    /// The embedded fonts have the first say, then the added ones, then the system's.
+    fn collection(&self, family: PCWSTR) -> Result<IDWriteFontCollection1> {
+        let added = ADDED.with_borrow(Vec::clone);
+        for collection in std::iter::once(&self.embedded).chain(added) {
+            let (mut index, mut exists) = (0, BOOL(0));
+            // SAFETY: Read-only lookup in a live collection with local out-parameters.
+            unsafe {
+                collection.FindFamilyName(family, &mut index, &mut exists)?;
+            }
+            if exists.as_bool() {
+                return Ok(collection.clone());
+            }
         }
-        Ok(if exists.as_bool() { &self.embedded } else { &self.system })
+        Ok(self.system.clone())
     }
 
     /// Clamp to the application's heaviest face instead of synthesizing a heavier one.
@@ -351,7 +380,7 @@ impl Fonts {
         let family: Vec<u16> = face.family.encode_utf16().chain(Some(0)).collect();
         let format = Self::face(
             &self.dw,
-            self.collection(PCWSTR(family.as_ptr()))?,
+            &self.collection(PCWSTR(family.as_ptr()))?,
             PCWSTR(family.as_ptr()),
         )?;
         if let Some((matches, family)) = face.fallback {
@@ -363,7 +392,7 @@ impl Fonts {
                 fallback.AddMapping(
                     &ranges,
                     &[family.as_ptr()],
-                    self.collection(PCWSTR(family.as_ptr()))?,
+                    &self.collection(PCWSTR(family.as_ptr()))?,
                     None,
                     None,
                     1.0,
@@ -618,6 +647,8 @@ fn with_driver<T>(enabled: bool, mut create: impl FnMut(D3D_DRIVER_TYPE) -> Resu
 
 pub struct Renderer<L: Look> {
     hardware_requested: bool,
+    /// How many added fonts the last frame could draw with.
+    added: usize,
     config: Config,
     /// See `Renderer::plain`.
     plain: bool,
@@ -763,6 +794,7 @@ impl<L: Look> Renderer<L> {
         let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
         Ok(Self {
             hardware_requested: hardware_acceleration(),
+            added: ADDED.with_borrow(Vec::len),
             config,
             plain,
             translucent: false,
@@ -819,11 +851,11 @@ impl<L: Look> Renderer<L> {
     }
 
     /// Run before waiting for a frame: a replaced swap chain needs its own frame slot.
-    /// A mode change, like device loss, returns false once so callers invalidate the presented scene.
+    /// A mode change or an added font, like device loss, returns false once so callers invalidate the presented scene.
     pub fn prepare(&mut self, hwnd: HWND, refresh_text: bool) -> Result<bool> {
-        let requested = hardware_acceleration();
-        if self.hardware_requested != requested {
-            self.hardware_requested = requested;
+        let (requested, added) = (hardware_acceleration(), ADDED.with_borrow(Vec::len));
+        if self.hardware_requested != requested || self.added != added {
+            (self.hardware_requested, self.added) = (requested, added);
             self.resources = None;
             return Ok(false);
         }
