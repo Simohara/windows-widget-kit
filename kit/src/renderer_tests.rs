@@ -300,6 +300,35 @@ mod recovery_tests {
                         let wanted = pixel_size(hwnd, CONFIG, plain, r.scale());
                         assert_eq!((w as i32, h as i32), wanted);
                     }
+                    // one bitmap for every frame, not two in turn: what moved leaves nothing behind
+                    let moved = |x: f32| Scene {
+                        height: 120.0,
+                        // a window with a shadow has an opaque ground over it
+                        items: [
+                            (Rect::new(0.0, 0.0, 240.0, 120.0), if plain { 0.5 } else { 1.0 }),
+                            (Rect::new(x, 20.0, 30.0, 30.0), 0.5),
+                        ]
+                        .into_iter()
+                        .zip(0..)
+                        .map(|((rect, alpha), id)| Item {
+                            id,
+                            kind: Kind::Fill {
+                                rect,
+                                radius: 0.0,
+                                color: Color::hex(0xff0000 >> (id * 8), alpha),
+                            },
+                        })
+                        .collect(),
+                    };
+                    for x in [10.0, 50.0, 90.0, 130.0] {
+                        assert!(r.render(&moved(x))?);
+                    }
+                    let resources = r.resources.as_mut().ok_or(Error::from(E_POINTER))?;
+                    assert!(resources.damage(&moved(10.0)).is_some()); // so those frames were drawn in part
+                    let partial = resources.read()?;
+                    resources.buffers = [None, None];
+                    resources.render(&moved(130.0))?;
+                    assert!(partial == resources.read()?);
                     // the style gone, as when the mouse is let back in: the next frame is there all the same
                     SetWindowLongPtrW(hwnd, GWL_EXSTYLE, WS_EX_NOREDIRECTIONBITMAP.0 as isize);
                     assert!(r.render(&scene)? && layered());
