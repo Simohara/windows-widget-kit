@@ -433,6 +433,11 @@ mod recovery_tests {
                     assert_eq!((desc.Width as i32, desc.Height as i32), (w, h));
                     assert_eq!(resources.config.height, height);
                 }
+                // with DirectComposition a translucent window keeps its swap chain and its styles
+                renderer.set_translucent(true);
+                assert!(renderer.resources.as_ref().is_some_and(|r| r.composed()));
+                assert!(!renderer.layered());
+                assert_eq!(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0, 0);
                 Ok(())
             })();
             DestroyWindow(hwnd)?;
