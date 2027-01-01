@@ -465,6 +465,13 @@ impl Fonts {
             let layout = self.dw.CreateTextLayout(&utf16, &format, 0.0, 0.0)?;
             layout.SetFontSize(size, all)?;
             layout.SetFontWeight(DWRITE_FONT_WEIGHT(face_weight.clamp(1, 999) as i32), all)?;
+            if let Ok(layout4) = layout.cast::<IDWriteTextLayout4>() {
+                let axes = [DWRITE_FONT_AXIS_VALUE {
+                    axisTag: DWRITE_FONT_AXIS_TAG_WEIGHT,
+                    value: f32::from(face_weight.clamp(1, 999)),
+                }];
+                let _ = layout4.SetFontAxisValues(&axes, all);
+            }
             layout.SetTypography(&self.features, all)?;
             if style.spacing != 0.0 {
                 layout

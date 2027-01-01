@@ -521,4 +521,82 @@ mod recovery_tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn variable_font_weight_interpolates_continuously() -> Result<()> {
+        #[derive(Clone, PartialEq, Debug)]
+        struct VarFace;
+        impl Look for VarFace {
+            type Id = u8;
+            type Font = ();
+            type Icon = ();
+            type Image = ();
+            fn font_files() -> &'static [&'static [u8]] {
+                &[]
+            }
+            fn face(_: ()) -> Face {
+                Face {
+                    family: "Bahnschrift",
+                    max_weight: 900,
+                    fallback: None,
+                }
+            }
+            fn icon(_: ()) -> &'static str {
+                ""
+            }
+            fn image(_: ()) -> &'static [u8] {
+                &[]
+            }
+        }
+        let weights = [400u16, 475, 550, 625, 700];
+        let mut prev_buf: Option<Vec<u8>> = None;
+        let mut prev_ink: Option<u64> = None;
+        for w in weights {
+            let scene = Scene::<VarFace> {
+                height: 40.0,
+                items: vec![
+                    Item {
+                        id: 0,
+                        kind: Kind::Fill {
+                            rect: Rect::new(0.0, 0.0, 180.0, 40.0),
+                            radius: 0.0,
+                            color: Color::hex(0xffffff, 1.0),
+                        },
+                    },
+                    Item {
+                        id: 1,
+                        kind: Kind::Text {
+                            text: "13.4w 71.9%".into(),
+                            x: 10.0,
+                            y: 20.0,
+                            align: Align::Left,
+                            font: (),
+                            size: 17.0,
+                            weight: w,
+                            line_height: 0.0,
+                            color: Color::hex(0x000000, 1.0),
+                        },
+                    },
+                ],
+            };
+            let (_, _, buf) = draw_offscreen(&scene, 180.0, 1.0, false)?;
+            // Total darkness across RGB channels measures glyph ink coverage.
+            let ink: u64 = buf
+                .chunks_exact(4)
+                .map(|px| u64::from(255 - px[0]))
+                .sum();
+            if let Some(pb) = prev_buf.as_ref() {
+                assert_ne!(&buf, pb, "weight {w} must differ from previous weight");
+            }
+            if let Some(pi) = prev_ink {
+                assert!(
+                    ink > pi,
+                    "weight {w} ink ({ink}) must exceed previous weight ink ({pi})"
+                );
+            }
+            prev_buf = Some(buf);
+            prev_ink = Some(ink);
+        }
+        Ok(())
+    }
 }
