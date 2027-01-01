@@ -416,28 +416,39 @@ impl Fonts {
             &self.collection(PCWSTR(family.as_ptr()))?,
             PCWSTR(family.as_ptr()),
         )?;
-        if let Some((matches, family)) = face.fallback {
-            let ranges = fallback_ranges(matches);
-            let family: Vec<u16> = family.encode_utf16().chain(Some(0)).collect();
-            // SAFETY: The range and family allocations outlive the synchronous DirectWrite calls.
-            unsafe {
-                let fallback = self.dw.CreateFontFallbackBuilder()?;
-                fallback.AddMapping(
-                    &ranges,
-                    &[family.as_ptr()],
-                    &self.collection(PCWSTR(family.as_ptr()))?,
-                    None,
-                    None,
-                    1.0,
-                )?;
-                fallback.AddMappings(&self.dw.GetSystemFontFallback()?)?;
-                format
-                    .cast::<IDWriteTextFormat1>()?
-                    .SetFontFallback(&fallback.CreateFontFallback()?)?;
-            }
+        if let Some((matches, family)) = face.fallback
+            // Wine leaves the font fallback builder unimplemented; there the format keeps its
+            // default mapping instead of the face's own one.
+            && let Err(error) = self.add_fallback(&format, matches, family)
+            && !unsupported(&error)
+        {
+            return Err(error);
         }
         self.faces.borrow_mut().insert(key, format.clone());
         Ok((format, weight.min(face.max_weight)))
+    }
+
+    /// Adds the face's own mapping and the system's to the format's font fallback.
+    fn add_fallback(&self, format: &IDWriteTextFormat, matches: fn(char) -> bool, family: &'static str) -> Result<()> {
+        let ranges = fallback_ranges(matches);
+        let family: Vec<u16> = family.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: The range and family allocations outlive the synchronous DirectWrite calls.
+        unsafe {
+            let fallback = self.dw.CreateFontFallbackBuilder()?;
+            fallback.AddMapping(
+                &ranges,
+                &[family.as_ptr()],
+                &self.collection(PCWSTR(family.as_ptr()))?,
+                None,
+                None,
+                1.0,
+            )?;
+            fallback.AddMappings(&self.dw.GetSystemFontFallback()?)?;
+            format
+                .cast::<IDWriteTextFormat1>()?
+                .SetFontFallback(&fallback.CreateFontFallback()?)?;
+        }
+        Ok(())
     }
 
     /// A one-line layout, its width, and its line baseline. `None` when there is nothing to draw:
@@ -741,8 +752,15 @@ struct Screen {
     swap: IDXGISwapChain1,
     /// Signalled when the swap chain can take a new frame (maximum frame latency 1).
     frame_wait: FrameWait,
-    dcomp: IDCompositionDevice,
-    _composition_target: IDCompositionTarget,
+    /// `None` on the window swap chain fallback, where every `Present1` shows the frame by itself.
+    composition: Option<Composition>,
+}
+
+/// The DirectComposition objects that keep the swap chain's visual attached to the window; the
+/// underscored ones only need to stay alive, and dropping `device` detaches the visual again.
+struct Composition {
+    device: IDCompositionDevice,
+    _target: IDCompositionTarget,
     _visual: IDCompositionVisual,
 }
 
@@ -764,26 +782,53 @@ impl Screen {
                 Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
                 ..Default::default()
             };
-            let swap = factory.CreateSwapChainForComposition(dxgi, &desc, None)?;
+            let (swap, composition) = match Self::composed(&factory, dxgi, hwnd, &desc) {
+                Ok((swap, composition)) => (swap, Some(composition)),
+                // Wine and Proton leave DirectComposition unimplemented; a window swap chain shows the
+                // frame on its own there.
+                Err(error) if unsupported(&error) => {
+                    (factory.CreateSwapChainForHwnd(dxgi, hwnd, &desc, None, None)?, None)
+                }
+                Err(error) => return Err(error),
+            };
             let swap2: IDXGISwapChain2 = swap.cast()?;
             swap2.SetMaximumFrameLatency(1)?;
             let frame_wait = FrameWait(swap2.GetFrameLatencyWaitableObject());
             if frame_wait.0.is_invalid() {
                 return Err(Error::from_thread());
             }
-
-            let dcomp: IDCompositionDevice = DCompositionCreateDevice(dxgi)?;
-            let composition_target = dcomp.CreateTargetForHwnd(hwnd, true)?;
-            let visual = dcomp.CreateVisual()?;
-            visual.SetContent(&swap)?;
-            composition_target.SetRoot(&visual)?;
             Ok(Self {
                 swap,
                 frame_wait,
-                dcomp,
-                _composition_target: composition_target,
-                _visual: visual,
+                composition,
             })
+        }
+    }
+
+    /// The swap chain composed onto `hwnd` through DirectComposition.
+    fn composed(
+        factory: &IDXGIFactory2,
+        dxgi: &IDXGIDevice,
+        hwnd: HWND,
+        desc: &DXGI_SWAP_CHAIN_DESC1,
+    ) -> Result<(IDXGISwapChain1, Composition)> {
+        // SAFETY: swap-chain and composition setup; every pointer passed is a live local and `hwnd` is the
+        // caller's live window.
+        unsafe {
+            let swap = factory.CreateSwapChainForComposition(dxgi, desc, None)?;
+            let dcomp: IDCompositionDevice = DCompositionCreateDevice(dxgi)?;
+            let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
+            let visual = dcomp.CreateVisual()?;
+            visual.SetContent(&swap)?;
+            target.SetRoot(&visual)?;
+            Ok((
+                swap,
+                Composition {
+                    device: dcomp,
+                    _target: target,
+                    _visual: visual,
+                },
+            ))
         }
     }
 }
@@ -808,6 +853,12 @@ fn device_lost(error: &Error) -> bool {
             | DXGI_ERROR_DEVICE_HUNG
             | DXGI_ERROR_DRIVER_INTERNAL_ERROR
     )
+}
+
+/// Whether the interface answers that it is simply not implemented, as Wine does for the
+/// DirectComposition and font fallback builder calls this file falls back from.
+fn unsupported(error: &Error) -> bool {
+    matches!(error.code(), E_NOTIMPL | DXGI_ERROR_UNSUPPORTED)
 }
 
 impl<L: Look> Renderer<L> {
@@ -945,7 +996,12 @@ impl<L: Look> Renderer<L> {
                     r.scale = dpi / 96.0;
                     r.resized((w, h));
                     if !r.plain {
-                        r.shadow = Some(r.make_shadow()?);
+                        // See `DeviceResources::build`: no shadow where command lists are refused.
+                        r.shadow = match r.make_shadow() {
+                            Ok(bitmap) => Some(bitmap),
+                            Err(error) if unsupported(&error) => None,
+                            Err(error) => return Err(error),
+                        };
                     }
                     r.buffers = [None, None];
                 }
@@ -1156,7 +1212,13 @@ impl<L: Look> DeviceResources<L> {
             };
             resources.resized((width, height));
             if !plain {
-                resources.shadow = Some(resources.make_shadow()?);
+                // Wine refuses EndDraw on command list targets; there the window keeps square
+                // corners and no outline or shadow.
+                resources.shadow = match resources.make_shadow() {
+                    Ok(bitmap) => Some(bitmap),
+                    Err(error) if unsupported(&error) => None,
+                    Err(error) => return Err(error),
+                };
             }
             Ok(resources)
         }
@@ -1244,7 +1306,12 @@ impl<L: Look> DeviceResources<L> {
                 ),
                 &self.brush,
             );
-            self.dc.EndDraw(None, None)?;
+            if let Err(error) = self.dc.EndDraw(None, None) {
+                // Wine refuses to end a command list and leaves the context on it; put the
+                // window's target back so the next frame starts from a known place.
+                self.dc.SetTarget(self.target.as_ref().ok_or(Error::from(E_POINTER))?);
+                return Err(error);
+            }
             shape.Close()?;
             shadow.SetInput(0, &shape, true);
             self.dc.SetTarget(&bitmap);
@@ -1263,6 +1330,27 @@ impl<L: Look> DeviceResources<L> {
             self.dc.EndDraw(None, None)?;
             self.dc.SetTarget(self.target.as_ref().ok_or(Error::from(E_POINTER))?);
             Ok(bitmap)
+        }
+    }
+
+    /// The scene frame as an opaque rounded box in a closed command list, the corner mask of a
+    /// full frame; the context is left on the window's target either way.
+    fn frame_shape(&self, frame: &D2D_RECT_F) -> Result<ID2D1CommandList> {
+        // SAFETY: records one rounded rectangle on our own context and restores the target.
+        unsafe {
+            let shape = self.dc.CreateCommandList()?;
+            self.dc.SetTarget(&shape);
+            self.dc.BeginDraw();
+            self.brush.SetColor(&D2D1_COLOR_F { a: 1.0, ..CLEAR });
+            self.dc
+                .FillRoundedRectangle(&rounded(*frame, self.config.radius), &self.brush);
+            if let Err(error) = self.dc.EndDraw(None, None) {
+                self.dc.SetTarget(self.target.as_ref().ok_or(Error::from(E_POINTER))?);
+                return Err(error);
+            }
+            shape.Close()?;
+            self.dc.SetTarget(self.target.as_ref().ok_or(Error::from(E_POINTER))?);
+            Ok(shape)
         }
     }
 
@@ -1313,17 +1401,14 @@ impl<L: Look> DeviceResources<L> {
         // SAFETY: Direct2D and DXGI calls on resources this struct owns; structs passed by pointer are
         // locals that outlive each call.
         unsafe {
+            // The opaque rounded box masks the frame's corners on a full redraw; where command
+            // lists are refused the window keeps square corners, like a plain one.
             let shape = if dirty.is_none() && !self.plain {
-                let shape = self.dc.CreateCommandList()?;
-                self.dc.SetTarget(&shape);
-                self.dc.BeginDraw();
-                self.brush.SetColor(&D2D1_COLOR_F { a: 1.0, ..CLEAR });
-                self.dc
-                    .FillRoundedRectangle(&rounded(frame, self.config.radius), &self.brush);
-                self.dc.EndDraw(None, None)?;
-                shape.Close()?;
-                self.dc.SetTarget(self.target.as_ref().ok_or(Error::from(E_POINTER))?);
-                Some(shape)
+                match self.frame_shape(&frame) {
+                    Ok(shape) => Some(shape),
+                    Err(error) if unsupported(&error) => None,
+                    Err(error) => return Err(error),
+                }
             } else {
                 None
             };
@@ -1513,8 +1598,13 @@ impl<L: Look> DeviceResources<L> {
                 self.buffers[self.buffer] = Some(scene.clone());
             }
             self.buffer ^= 1;
+            // A window swap chain presents each frame at `Present1` already; only the composed one
+            // has a commit to make.
             match &self.screen {
-                Some(screen) => screen.dcomp.Commit(),
+                Some(screen) => screen
+                    .composition
+                    .as_ref()
+                    .map_or(Ok(()), |composition| composition.device.Commit()),
                 None => Ok(()),
             }
         }
