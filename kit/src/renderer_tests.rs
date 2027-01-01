@@ -582,7 +582,9 @@ mod recovery_tests {
             let (_, _, buf) = draw_offscreen(&scene, 180.0, 1.0, false)?;
             // Total darkness across RGB channels measures glyph ink coverage.
             let ink: u64 = buf
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|px| u64::from(255 - px[0]))
                 .sum();
             if let Some(pb) = prev_buf.as_ref() {

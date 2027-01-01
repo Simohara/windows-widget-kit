@@ -1796,7 +1796,10 @@ mod tests {
                     w.app.height = 115.0;
                     let t0 = Instant::now();
                     assert!(w.frame(hwnd)?.is_empty());
-                    assert!(t0.elapsed() < Duration::from_millis(500), "stalled on non-animating present");
+                    assert!(
+                        t0.elapsed() < Duration::from_millis(500),
+                        "stalled on non-animating present"
+                    );
                     assert!(!w.held);
                     Ok(())
                 })?;
@@ -1877,7 +1880,10 @@ mod tests {
                 tick_overlay_anim::<SlotApp>(hwnd);
                 check(&mut |w| {
                     assert!(!w.drew);
-                    assert!(w.needs_draw(), "must still draw when SetWindowPos did not trigger WM_SIZE");
+                    assert!(
+                        w.needs_draw(),
+                        "must still draw when SetWindowPos did not trigger WM_SIZE"
+                    );
                     assert!(w.frame(hwnd)?.is_empty());
                     assert!(w.held, "unchanged morph frame keeps slot held");
                     w.overlay_anim = Some(OverlayAnim::Morph {
@@ -1898,7 +1904,10 @@ mod tests {
                 })?;
                 let t0 = Instant::now();
                 tick_overlay_anim::<SlotApp>(hwnd);
-                assert!(t0.elapsed() < Duration::from_millis(500), "WM_SIZE stalled on held slot");
+                assert!(
+                    t0.elapsed() < Duration::from_millis(500),
+                    "WM_SIZE stalled on held slot"
+                );
                 check(&mut |w| {
                     assert!(w.drew);
                     assert!(!w.held, "WM_SIZE present must release held slot across ResizeBuffers");
@@ -2141,7 +2150,11 @@ mod tests {
             run_ops::<StaticApp>(hwnd, vec![Op::Panel(220.0, 140.0)]);
             let style = ex();
             assert_eq!(style & WS_EX_NOACTIVATE.0, 0, "Op::Panel must strip WS_EX_NOACTIVATE");
-            assert_eq!(style & THROUGH, 0, "Op::Panel without desired_through must strip THROUGH");
+            assert_eq!(
+                style & THROUGH,
+                0,
+                "Op::Panel without desired_through must strip THROUGH"
+            );
             assert!(
                 with::<StaticApp, _>(hwnd, |w| {
                     w.panel && !w.overlay && w.overlay_anim.is_none() && w.saved_overlay.is_none()
