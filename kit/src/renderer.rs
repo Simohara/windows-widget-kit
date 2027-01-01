@@ -433,10 +433,25 @@ impl Fonts {
         Ok((format, weight.min(face.max_weight)))
     }
 
+    /// `family`, or its name without " UI" where there is no such font: Wine has Microsoft YaHei, but not its UI cut.
+    fn installed(&self, family: &'static str) -> Result<&'static str> {
+        let Some(short) = family.strip_suffix(" UI") else {
+            return Ok(family);
+        };
+        let name: Vec<u16> = family.encode_utf16().chain(Some(0)).collect();
+        let name = PCWSTR(name.as_ptr());
+        let (mut index, mut exists) = (0, BOOL(0));
+        // SAFETY: Read-only lookup in a live collection with local out-parameters.
+        unsafe {
+            self.collection(name)?.FindFamilyName(name, &mut index, &mut exists)?;
+        }
+        Ok(if exists.as_bool() { family } else { short })
+    }
+
     /// Adds the face's own mapping and the system's to the format's font fallback.
     fn add_fallback(&self, format: &IDWriteTextFormat, matches: fn(char) -> bool, family: &'static str) -> Result<()> {
         let ranges = fallback_ranges(matches);
-        let family: Vec<u16> = family.encode_utf16().chain(Some(0)).collect();
+        let family: Vec<u16> = self.installed(family)?.encode_utf16().chain(Some(0)).collect();
         // SAFETY: The range and family allocations outlive the synchronous DirectWrite calls.
         unsafe {
             let fallback = self.dw.CreateFontFallbackBuilder()?;
@@ -448,7 +463,12 @@ impl Fonts {
                 None,
                 1.0,
             )?;
-            fallback.AddMappings(&self.dw.GetSystemFontFallback()?)?;
+            // Wine cannot add the system's; the face's own goes in without them there.
+            if let Err(error) = fallback.AddMappings(&self.dw.GetSystemFontFallback()?)
+                && !unsupported(&error)
+            {
+                return Err(error);
+            }
             format
                 .cast::<IDWriteTextFormat1>()?
                 .SetFontFallback(&fallback.CreateFontFallback()?)?;

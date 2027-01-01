@@ -243,6 +243,15 @@ mod recovery_tests {
     }
 
     #[test]
+    fn a_missing_ui_font_gives_way_to_the_one_it_is_cut_from() -> Result<()> {
+        let fonts = Fonts::new(&[])?;
+        assert_eq!(fonts.installed("Microsoft YaHei UI")?, "Microsoft YaHei UI");
+        assert_eq!(fonts.installed("Tahoma UI")?, "Tahoma");
+        assert_eq!(fonts.installed("No Such Font")?, "No Such Font");
+        Ok(())
+    }
+
+    #[test]
     fn without_composition_what_shows_the_desktop_is_layered_and_the_rest_is_not() -> Result<()> {
         use windows::Win32::UI::WindowsAndMessaging::*;
         // SAFETY: hidden test-owned windows, destroyed after the renderers are released.
