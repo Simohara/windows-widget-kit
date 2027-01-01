@@ -124,6 +124,7 @@ mod recovery_tests {
             )?;
             let result = (|| -> Result<()> {
                 let mut r = Renderer::<Plain>::plain(hwnd)?;
+                assert!(r.prepare(hwnd, false)?);
                 let available = r.is_hardware_accelerated();
                 println!("default hardware = {available}");
                 r.set_ui_scale(1.1);

@@ -1139,6 +1139,8 @@ impl<L: Look> Renderer<L> {
 
     /// For a window whose frame the system draws: the scene fills the client area from its top-left corner and
     /// takes its size. No margin, shadow, outline or rounding. `Scene::height` is the client area's height.
+    /// The device is built on the first `prepare`, so `set_translucent` before that decides how the window
+    /// reaches the screen.
     pub fn plain(hwnd: HWND) -> Result<Self> {
         let config = Config {
             width: 0.0,
@@ -1151,7 +1153,17 @@ impl<L: Look> Renderer<L> {
 
     fn with(hwnd: HWND, config: Config, plain: bool) -> Result<Self> {
         let fonts = Fonts::new(L::font_files())?;
-        let resources = DeviceResources::new(hwnd, fonts.clone(), config, plain, 1.0, false)?;
+        let (resources, scale) = if plain {
+            // SAFETY: queries on the caller's live window.
+            let scale = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
+            // A plain window reaches the screen as its first frame says: building its device now, before
+            // `set_translucent`, would take a window swap chain on Wine that it can never leave again.
+            (None, scale)
+        } else {
+            let resources = DeviceResources::new(hwnd, fonts.clone(), config, plain, 1.0, false)?;
+            let scale = resources.scale;
+            (Some(resources), scale)
+        };
         // SAFETY: queries on the caller's live window.
         let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
         Ok(Self {
@@ -1163,9 +1175,9 @@ impl<L: Look> Renderer<L> {
             ui_scale: 1.0,
             overlay_opacity: 1.0,
             overlay_scale: 1.0,
-            scale: resources.scale,
+            scale,
             fonts,
-            resources: Some(resources),
+            resources,
             monitor,
         })
     }
