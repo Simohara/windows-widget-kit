@@ -545,6 +545,18 @@ fn tick_overlay_anim<A: App>(hwnd: HWND) {
     }
 }
 
+/// The extended style `old` with the mouse let through, or back in. `layered` is [`Renderer::layered`]: such a window
+/// keeps `WS_EX_LAYERED`, as it loses its picture with it.
+pub fn through_style(old: u32, through: bool, layered: bool) -> u32 {
+    if through {
+        old | THROUGH
+    } else if layered {
+        old & !WS_EX_TRANSPARENT.0
+    } else {
+        old & !THROUGH
+    }
+}
+
 /// Lets the mouse through, unless the pointer is over something that answers or holds it.
 fn pass<A: App>(hwnd: HWND, through: bool) {
     // SAFETY: queries with local out-parameters, and the styles of our own window.
@@ -559,12 +571,9 @@ fn pass<A: App>(hwnd: HWND, through: bool) {
                 let scale = w.renderer.scale();
                 !w.app.is_drag_area(p.x as f32 / scale, p.y as f32 / scale)
             }) != Some(false);
+        let layered = with::<A, _>(hwnd, |w| w.renderer.layered()).unwrap_or(false);
         let old = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        let new = if through && !answers && GetCapture() != hwnd {
-            old | THROUGH
-        } else {
-            old & !THROUGH
-        };
+        let new = through_style(old, through && !answers && GetCapture() != hwnd, layered);
         if new != old {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new as isize);
         }
@@ -2189,6 +2198,16 @@ mod tests {
             let _ = PeekMessageW(&mut msg, None, WM_QUIT, WM_QUIT, PM_REMOVE);
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_layered_window_stays_layered_when_the_mouse_is_let_back_in() {
+        let own = WS_EX_TOPMOST.0;
+        for layered in [false, true] {
+            assert_eq!(through_style(own, true, layered), own | THROUGH);
+        }
+        assert_eq!(through_style(own | THROUGH, false, false), own);
+        assert_eq!(through_style(own | THROUGH, false, true), own | WS_EX_LAYERED.0);
     }
 
     #[test]

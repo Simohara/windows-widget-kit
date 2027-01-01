@@ -13,6 +13,7 @@ use std::hash::{Hash, Hasher};
 use std::mem::ManuallyDrop;
 use std::path::Path;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -22,17 +23,21 @@ use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::Threading::WaitForSingleObjectEx;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GWL_EXSTYLE, GetClientRect, GetWindowLongPtrW, SetWindowLongPtrW, ULW_ALPHA, UpdateLayeredWindow, WS_EX_LAYERED,
+};
 use windows::core::*;
 use windows_numerics::{Matrix3x2, Vector2};
 
 /// Transparent margin around the full-height content box, where the shadow is drawn. DIPs.
 pub const MARGIN: f32 = 40.0;
+/// Time between two frames of a layered window.
+const LAYERED_FRAME: Duration = Duration::from_millis(16);
 #[derive(Clone, Copy)]
 pub struct Config {
     pub width: f32,
@@ -676,6 +681,11 @@ fn path_geometry(d2d: &ID2D1Factory1, data: &str) -> Result<ID2D1PathGeometry1> 
 thread_local! {
     static HARDWARE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
+#[cfg(test)]
+thread_local! {
+    /// Answers as Wine does, which has no DirectComposition.
+    static NO_COMPOSITION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// Prefer hardware on this UI thread (default). Call before creating windows to restore a
 /// saved preference. Existing windows switch through the device recovery path on their next draw.
@@ -722,6 +732,10 @@ struct DeviceResources<L: Look> {
     size: (i32, i32),
     /// What shows the target in a window; `None` when the target is a bitmap of its own.
     screen: Option<Screen>,
+    /// The window that gets that bitmap through `UpdateLayeredWindow`; `None` for a picture without a window.
+    layered: Option<HWND>,
+    /// When the layered window was last given one.
+    shown_at: Option<Instant>,
     dc: ID2D1DeviceContext,
     /// Pixels per DIP of the target.
     scale: f32,
@@ -765,7 +779,8 @@ struct Composition {
 }
 
 impl Screen {
-    fn new(hwnd: HWND, dxgi: &IDXGIDevice, (width, height): (i32, i32)) -> Result<Self> {
+    /// `None` when only a layered window can show frames that let the desktop through.
+    fn new(hwnd: HWND, dxgi: &IDXGIDevice, (width, height): (i32, i32), see_through: bool) -> Result<Option<Self>> {
         // SAFETY: swap-chain and composition setup; every pointer passed is a live local and `hwnd` is the
         // caller's live window.
         unsafe {
@@ -785,10 +800,19 @@ impl Screen {
             let (swap, composition) = match Self::composed(&factory, dxgi, hwnd, &desc) {
                 Ok((swap, composition)) => (swap, Some(composition)),
                 // Wine and Proton leave DirectComposition unimplemented; a window swap chain shows the
-                // frame on its own there.
-                Err(error) if unsupported(&error) => {
+                // frame on its own there, but never lets the desktop through.
+                Err(error) if error.code() == E_NOTIMPL => {
+                    if see_through {
+                        return Ok(None);
+                    }
+                    set_layered(hwnd, false); // what a swap chain draws on a layered window is not shown
+                    let desc = DXGI_SWAP_CHAIN_DESC1 {
+                        AlphaMode: DXGI_ALPHA_MODE_IGNORE, // all a window swap chain takes
+                        ..desc
+                    };
                     (factory.CreateSwapChainForHwnd(dxgi, hwnd, &desc, None, None)?, None)
                 }
+                // any other failure is the driver's: `with_driver` goes on to WARP
                 Err(error) => return Err(error),
             };
             let swap2: IDXGISwapChain2 = swap.cast()?;
@@ -797,11 +821,11 @@ impl Screen {
             if frame_wait.0.is_invalid() {
                 return Err(Error::from_thread());
             }
-            Ok(Self {
+            Ok(Some(Self {
                 swap,
                 frame_wait,
                 composition,
-            })
+            }))
         }
     }
 
@@ -812,6 +836,10 @@ impl Screen {
         hwnd: HWND,
         desc: &DXGI_SWAP_CHAIN_DESC1,
     ) -> Result<(IDXGISwapChain1, Composition)> {
+        #[cfg(test)]
+        if NO_COMPOSITION.get() {
+            return Err(Error::from(E_NOTIMPL));
+        }
         // SAFETY: swap-chain and composition setup; every pointer passed is a live local and `hwnd` is the
         // caller's live window.
         unsafe {
@@ -829,6 +857,112 @@ impl Screen {
                     _visual: visual,
                 },
             ))
+        }
+    }
+}
+
+fn set_layered(hwnd: HWND, on: bool) {
+    // SAFETY: a style of the caller's live window.
+    unsafe {
+        let old = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let new = if on {
+            old | WS_EX_LAYERED.0
+        } else {
+            old & !WS_EX_LAYERED.0
+        };
+        if new != old {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new as isize);
+        }
+    }
+}
+
+/// Hands a layered window its picture: rows of premultiplied BGRA.
+fn update_layered(hwnd: HWND, (width, height, rows): &(u32, u32, Vec<u8>)) -> Result<()> {
+    let size = SIZE {
+        cx: *width as i32,
+        cy: *height as i32,
+    };
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: size.cx,
+            biHeight: -size.cy, // from the top down
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+        ..Default::default()
+    };
+    set_layered(hwnd, true);
+    // SAFETY: the section holds as many bytes as `rows`, which `read` made for the same size; both GDI objects are
+    // ours and go before this returns.
+    unsafe {
+        let mut bits = std::ptr::null_mut();
+        let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
+        std::ptr::copy_nonoverlapping(rows.as_ptr(), bits.cast::<u8>(), rows.len());
+        let dc = CreateCompatibleDC(None);
+        let old = SelectObject(dc, bitmap.into());
+        let origin = Some(&POINT::default() as *const _);
+        let shown = UpdateLayeredWindow(
+            hwnd,
+            None,
+            None,
+            Some(&size),
+            Some(dc),
+            origin,
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        );
+        SelectObject(dc, old);
+        let _ = DeleteDC(dc);
+        let _ = DeleteObject(bitmap.into());
+        shown
+    }
+}
+
+/// The bitmap frames are drawn into: the swap chain's, or without one a bitmap of its own that can be read back.
+fn make_target(
+    dc: &ID2D1DeviceContext,
+    screen: Option<&Screen>,
+    (width, height): (i32, i32),
+    dpi: f32,
+) -> Result<ID2D1Bitmap1> {
+    let options = if screen.is_some() {
+        D2D1_BITMAP_OPTIONS_CANNOT_DRAW
+    } else {
+        D2D1_BITMAP_OPTIONS_NONE
+    };
+    let props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: dpi,
+        dpiY: dpi,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | options,
+        ..Default::default()
+    };
+    // SAFETY: resource creation on the caller's live context; every pointer passed is a live local.
+    unsafe {
+        match screen {
+            Some(screen) => {
+                let surface: IDXGISurface = screen.swap.GetBuffer(0)?;
+                dc.CreateBitmapFromDxgiSurface(&surface, Some(&props))
+            }
+            None => {
+                let size = D2D_SIZE_U {
+                    width: width as u32,
+                    height: height as u32,
+                };
+                dc.CreateBitmap(size, None, 0, &props)
+            }
         }
     }
 }
@@ -855,8 +989,8 @@ fn device_lost(error: &Error) -> bool {
     )
 }
 
-/// Whether the interface answers that it is simply not implemented, as Wine does for the
-/// DirectComposition and font fallback builder calls this file falls back from.
+/// Whether the interface answers that it is simply not implemented, as Wine does for the command
+/// list and font fallback builder calls this file falls back from.
 fn unsupported(error: &Error) -> bool {
     matches!(error.code(), E_NOTIMPL | DXGI_ERROR_UNSUPPORTED)
 }
@@ -880,7 +1014,7 @@ impl<L: Look> Renderer<L> {
 
     fn with(hwnd: HWND, config: Config, plain: bool) -> Result<Self> {
         let fonts = Fonts::new(L::font_files())?;
-        let resources = DeviceResources::new(hwnd, fonts.clone(), config, plain, 1.0)?;
+        let resources = DeviceResources::new(hwnd, fonts.clone(), config, plain, 1.0, false)?;
         // SAFETY: queries on the caller's live window.
         let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
         Ok(Self {
@@ -930,8 +1064,11 @@ impl<L: Look> Renderer<L> {
     pub fn set_translucent(&mut self, translucent: bool) {
         if self.translucent != translucent {
             self.translucent = translucent;
-            if let Some(r) = &mut self.resources {
-                r.set_translucent(translucent);
+            match &mut self.resources {
+                // without DirectComposition it decides the way to the screen, which `prepare` then sets up anew
+                Some(r) if r.plain && !r.composed() => self.resources = None,
+                Some(r) => r.set_translucent(translucent),
+                None => {}
             }
         }
     }
@@ -939,6 +1076,11 @@ impl<L: Look> Renderer<L> {
     /// Whether the current device actually uses the GPU.
     pub fn is_hardware_accelerated(&self) -> bool {
         self.resources.as_ref().is_some_and(|r| r.hardware)
+    }
+
+    /// Whether the window shows its frames through `UpdateLayeredWindow`, and so has to keep `WS_EX_LAYERED`.
+    pub fn layered(&self) -> bool {
+        self.resources.as_ref().is_some_and(|r| r.layered.is_some())
     }
 
     /// Run before waiting for a frame: a replaced swap chain needs its own frame slot.
@@ -952,8 +1094,14 @@ impl<L: Look> Renderer<L> {
         }
         let result = (|| {
             if self.resources.is_none() {
-                let mut resources =
-                    DeviceResources::new(hwnd, self.fonts.clone(), self.config, self.plain, self.ui_scale)?;
+                let mut resources = DeviceResources::new(
+                    hwnd,
+                    self.fonts.clone(),
+                    self.config,
+                    self.plain,
+                    self.ui_scale,
+                    self.translucent,
+                )?;
                 resources.set_translucent(self.translucent);
                 resources.overlay_opacity = self.overlay_opacity;
                 resources.overlay_scale = self.overlay_scale;
@@ -968,28 +1116,16 @@ impl<L: Look> Renderer<L> {
                 if r.scale != dpi / 96.0 || r.size != (w, h) {
                     r.dc.SetTarget(None::<&ID2D1Image>);
                     r.target = None;
-                    let swap = r.screen.as_ref().ok_or(Error::from(E_POINTER))?.swap.clone();
-                    swap.ResizeBuffers(
-                        0,
-                        w as u32,
-                        h as u32,
-                        DXGI_FORMAT_UNKNOWN,
-                        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
-                    )?;
-                    let surface: IDXGISurface = swap.GetBuffer(0)?;
-                    let target = r.dc.CreateBitmapFromDxgiSurface(
-                        &surface,
-                        Some(&D2D1_BITMAP_PROPERTIES1 {
-                            pixelFormat: D2D1_PIXEL_FORMAT {
-                                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                            },
-                            dpiX: dpi,
-                            dpiY: dpi,
-                            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-                            ..Default::default()
-                        }),
-                    )?;
+                    if let Some(screen) = &r.screen {
+                        screen.swap.ResizeBuffers(
+                            0,
+                            w as u32,
+                            h as u32,
+                            DXGI_FORMAT_UNKNOWN,
+                            DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+                        )?;
+                    }
+                    let target = make_target(&r.dc, r.screen.as_ref(), (w, h), dpi)?;
                     r.dc.SetTarget(&target);
                     r.target = Some(target);
                     r.dc.SetDpi(dpi, dpi);
@@ -1078,18 +1214,20 @@ impl<L: Look> Renderer<L> {
 impl<L: Look> DeviceResources<L> {
     /// Sets up drawing for `hwnd`, which must have `WS_EX_NOREDIRECTIONBITMAP`. The scale comes from the
     /// window's DPI and the swap chain is `window_size(scale)` pixels; the caller gives the window that size.
-    fn new(hwnd: HWND, fonts: Fonts, config: Config, plain: bool, ui_scale: f32) -> Result<Self> {
+    fn new(hwnd: HWND, fonts: Fonts, config: Config, plain: bool, ui_scale: f32, translucent: bool) -> Result<Self> {
         // SAFETY: read-only query on the caller's live window.
         let scale = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 * ui_scale / 96.0;
         let size = pixel_size(hwnd, config, plain, scale);
         // Retry the whole device setup, including DirectComposition, not just D3D11CreateDevice.
         with_driver(hardware_acceleration(), |driver| {
-            Self::build(Some((hwnd, driver)), fonts.clone(), config, plain, size, scale)
+            let window = Some((hwnd, driver, translucent || !plain));
+            Self::build(window, fonts.clone(), config, plain, size, scale)
         })
     }
 
+    /// `window`: what it draws for, the driver, and whether the desktop is to show through it.
     fn build(
-        window: Option<(HWND, D3D_DRIVER_TYPE)>,
+        window: Option<(HWND, D3D_DRIVER_TYPE, bool)>,
         fonts: Fonts,
         config: Config,
         plain: bool,
@@ -1099,8 +1237,8 @@ impl<L: Look> DeviceResources<L> {
         // SAFETY: device setup; every pointer passed is a live local.
         unsafe {
             let dpi = scale * 96.0;
-            let hwnd = window.map(|(hwnd, _)| hwnd);
-            let driver = window.map_or(D3D_DRIVER_TYPE_WARP, |(_, driver)| driver);
+            let hwnd = window.map(|(hwnd, ..)| hwnd);
+            let driver = window.map_or(D3D_DRIVER_TYPE_WARP, |(_, driver, _)| driver);
             let mut d3d = None;
             D3D11CreateDevice(
                 None,
@@ -1114,40 +1252,17 @@ impl<L: Look> DeviceResources<L> {
                 None,
             )?;
             let dxgi: IDXGIDevice = d3d.ok_or(Error::from(E_POINTER))?.cast()?;
-            let screen = hwnd.map(|hwnd| Screen::new(hwnd, &dxgi, (width, height))).transpose()?;
+            let screen = match window {
+                Some((hwnd, _, see_through)) => Screen::new(hwnd, &dxgi, (width, height), see_through)?,
+                None => None,
+            };
+            let layered = hwnd.filter(|_| screen.is_none());
 
             let d2d: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let dc = d2d
                 .CreateDevice(&dxgi)?
                 .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
-            let options = if screen.is_some() {
-                D2D1_BITMAP_OPTIONS_CANNOT_DRAW
-            } else {
-                D2D1_BITMAP_OPTIONS_NONE
-            };
-            let props = D2D1_BITMAP_PROPERTIES1 {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: dpi,
-                dpiY: dpi,
-                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | options,
-                ..Default::default()
-            };
-            let target = match &screen {
-                Some(screen) => {
-                    let surface: IDXGISurface = screen.swap.GetBuffer(0)?;
-                    dc.CreateBitmapFromDxgiSurface(&surface, Some(&props))?
-                }
-                None => {
-                    let size = D2D_SIZE_U {
-                        width: width as u32,
-                        height: height as u32,
-                    };
-                    dc.CreateBitmap(size, None, 0, &props)?
-                }
-            };
+            let target = make_target(&dc, screen.as_ref(), (width, height), dpi)?;
             dc.SetTarget(&target);
             dc.SetDpi(dpi, dpi);
 
@@ -1191,6 +1306,8 @@ impl<L: Look> DeviceResources<L> {
                 plain,
                 size: (width, height),
                 screen,
+                layered,
+                shown_at: None,
                 dc,
                 scale,
                 target: Some(target),
@@ -1239,6 +1356,11 @@ impl<L: Look> DeviceResources<L> {
         unsafe {
             self.dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         }
+    }
+
+    /// Whether DirectComposition shows the frames, which takes translucent and opaque ones alike.
+    fn composed(&self) -> bool {
+        self.screen.as_ref().is_some_and(|screen| screen.composition.is_some())
     }
 
     /// Left edge of the scene box in the target.
@@ -1363,6 +1485,9 @@ impl<L: Look> DeviceResources<L> {
                 // APC completion is not a frame slot.
                 WaitForSingleObjectEx(screen.frame_wait.0, 1000, false);
             }
+        } else if let Some(at) = self.shown_at {
+            // nothing tells when a layered window can take a frame
+            std::thread::sleep(LAYERED_FRAME.saturating_sub(at.elapsed()));
         }
     }
 
@@ -1595,6 +1720,9 @@ impl<L: Look> DeviceResources<L> {
                         },
                     )
                     .ok()?;
+            } else if let Some(hwnd) = self.layered {
+                update_layered(hwnd, &self.read()?)?;
+                self.shown_at = Some(Instant::now());
             }
             if !overlay_fx {
                 self.buffers[self.buffer] = Some(scene.clone());

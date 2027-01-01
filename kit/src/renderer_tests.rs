@@ -242,6 +242,72 @@ mod recovery_tests {
         }
     }
 
+    #[test]
+    fn without_composition_what_shows_the_desktop_is_layered_and_the_rest_is_not() -> Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        // SAFETY: hidden test-owned windows, destroyed after the renderers are released.
+        unsafe {
+            NO_COMPOSITION.set(true);
+            let result = (|| -> Result<()> {
+                for plain in [true, false] {
+                    let hwnd = CreateWindowExW(
+                        WS_EX_NOREDIRECTIONBITMAP,
+                        w!("STATIC"),
+                        w!(""),
+                        WS_POPUP,
+                        0,
+                        0,
+                        220,
+                        140,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )?;
+                    let layered = || GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 != 0;
+                    let scene = Scene {
+                        height: 120.0,
+                        items: Vec::new(),
+                    };
+                    let mut r = if plain {
+                        Renderer::<Plain>::plain(hwnd)?
+                    } else {
+                        Renderer::<Plain>::new(hwnd, CONFIG)?
+                    };
+                    // a plain window is opaque until told otherwise; one with a shadow never is
+                    assert_eq!(r.layered(), !plain);
+                    assert!(r.prepare(hwnd, true)? && r.render(&scene)?);
+                    assert_eq!(layered(), !plain);
+
+                    r.set_translucent(true);
+                    for (width, height) in [(220, 140), (260, 90)] {
+                        SetWindowPos(hwnd, None, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)?;
+                        assert!(r.prepare(hwnd, false)?);
+                        r.wait_frame();
+                        assert!(r.render(&scene)?);
+                        assert!(r.layered() && layered());
+                        let resources = r.resources.as_ref().ok_or(Error::from(E_POINTER))?;
+                        let (w, h, _) = resources.read()?;
+                        let wanted = pixel_size(hwnd, CONFIG, plain, r.scale());
+                        assert_eq!((w as i32, h as i32), wanted);
+                    }
+                    // the style gone, as when the mouse is let back in: the next frame is there all the same
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, WS_EX_NOREDIRECTIONBITMAP.0 as isize);
+                    assert!(r.render(&scene)? && layered());
+
+                    r.set_translucent(false);
+                    assert!(r.prepare(hwnd, false)? && r.render(&scene)?);
+                    assert_eq!((r.layered(), layered()), (!plain, !plain));
+                    drop(r);
+                    DestroyWindow(hwnd)?;
+                }
+                Ok(())
+            })();
+            NO_COMPOSITION.set(false);
+            result
+        }
+    }
+
     /// On white: the second kind drawn over the first, only where they differ, and drawn alone.
     fn changed(kinds: [Kind<Plain>; 2]) -> Result<[Vec<u8>; 2]> {
         let [before, after] = kinds.map(|kind| {
