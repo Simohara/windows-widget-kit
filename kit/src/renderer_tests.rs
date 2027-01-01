@@ -863,4 +863,66 @@ mod recovery_tests {
         }
         Ok(())
     }
+
+    /// 600 must stay bold in the characters a second font draws, and where the face itself has only fixed weights.
+    #[test]
+    fn a_font_with_fixed_weights_still_has_its_bold() -> Result<()> {
+        #[derive(Clone, PartialEq, Debug)]
+        struct Fixed;
+        impl Look for Fixed {
+            type Id = u8;
+            type Font = &'static str;
+            type Icon = ();
+            type Image = ();
+            fn font_files() -> &'static [&'static [u8]] {
+                &[]
+            }
+            fn face(family: &'static str) -> Face {
+                Face {
+                    family,
+                    max_weight: 700,
+                    fallback: Some((|c| c >= '\u{2e80}', "Microsoft YaHei UI")),
+                }
+            }
+            fn icon(_: ()) -> &'static str {
+                ""
+            }
+            fn image(_: ()) -> &'static [u8] {
+                &[]
+            }
+        }
+        let ink = |family: &'static str, weight: u16| -> Result<u64> {
+            let items = vec![
+                Item {
+                    id: 0,
+                    kind: Kind::Fill {
+                        rect: Rect::new(0.0, 0.0, 80.0, 40.0),
+                        radius: 0.0,
+                        color: Color::hex(0xffffff, 1.0),
+                    },
+                },
+                Item {
+                    id: 1,
+                    kind: Kind::Text {
+                        text: "\u{65b0}\u{5e74}".into(),
+                        x: 4.0,
+                        y: 30.0,
+                        align: Align::Left,
+                        font: family,
+                        size: 24.0,
+                        weight,
+                        line_height: 0.0,
+                        color: Color::hex(0x000000, 1.0),
+                    },
+                },
+            ];
+            let (_, _, buf) = draw_offscreen(&Scene::<Fixed> { height: 40.0, items }, 80.0, 1.0, false)?;
+            Ok(buf.as_chunks::<4>().0.iter().map(|px| u64::from(255 - px[0])).sum())
+        };
+        for family in ["Bahnschrift", "Microsoft YaHei UI"] {
+            let (regular, bold) = (ink(family, 400)?, ink(family, 600)?);
+            assert!(bold * 10 > regular * 11, "{family}: bold draws {bold}, regular {regular}");
+        }
+        Ok(())
+    }
 }

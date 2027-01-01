@@ -186,7 +186,7 @@ pub struct Fonts {
     dw: IDWriteFactory5,
     embedded: IDWriteFontCollection1,
     system: IDWriteFontCollection1,
-    faces: Rc<RefCell<HashMap<FontKey, IDWriteTextFormat>>>,
+    faces: Rc<RefCell<HashMap<FontKey, Slot>>>,
     features: IDWriteTypography,
     _loader: Rc<FontLoader>,
     layouts: Rc<RefCell<LayoutCache>>,
@@ -410,11 +410,36 @@ impl Fonts {
         Ok(self.system.clone())
     }
 
+    /// Whether `family` has a weight axis. Asked for 600 by axis value, a font with fixed weights draws its Regular
+    /// where `SetFontWeight` alone takes its Bold.
+    fn variable(&self, family: &str) -> bool {
+        let family: Vec<u16> = family.encode_utf16().chain(Some(0)).collect();
+        let family = PCWSTR(family.as_ptr());
+        let ask = || -> Result<bool> {
+            let collection = self.collection(family)?;
+            let (mut index, mut exists) = (0, BOOL(0));
+            // SAFETY: Read-only lookups in a live collection with local out-parameters.
+            unsafe {
+                collection.FindFamilyName(family, &mut index, &mut exists)?;
+                if !exists.as_bool() {
+                    return Ok(false);
+                }
+                let font = collection.GetFontFamily(index)?.GetFont(0)?;
+                Ok(font
+                    .CreateFontFace()?
+                    .cast::<IDWriteFontFace5>()?
+                    .HasVariations()
+                    .as_bool())
+            }
+        };
+        ask().unwrap_or(false)
+    }
+
     /// Clamp to the application's heaviest face instead of synthesizing a heavier one.
-    fn slot(&self, face: Face, weight: u16) -> Result<(IDWriteTextFormat, u16)> {
+    fn slot(&self, face: Face, weight: u16) -> Result<(Slot, u16)> {
         let key = Self::key(face);
-        if let Some(format) = self.faces.borrow().get(&key) {
-            return Ok((format.clone(), weight.min(face.max_weight)));
+        if let Some(slot) = self.faces.borrow().get(&key) {
+            return Ok((slot.clone(), weight.min(face.max_weight)));
         }
         let family: Vec<u16> = face.family.encode_utf16().chain(Some(0)).collect();
         let format = Self::face(
@@ -430,8 +455,13 @@ impl Fonts {
         {
             return Err(error);
         }
-        self.faces.borrow_mut().insert(key, format.clone());
-        Ok((format, weight.min(face.max_weight)))
+        let slot = Slot {
+            format,
+            variable: self.variable(face.family),
+            fallback_variable: face.fallback.is_some_and(|(_, family)| self.variable(family)),
+        };
+        self.faces.borrow_mut().insert(key, slot.clone());
+        Ok((slot, weight.min(face.max_weight)))
     }
 
     /// Adds the face's own mapping and the system's to the format's font fallback.
@@ -498,8 +528,8 @@ impl Fonts {
         };
         // SAFETY: DirectWrite calls on live interfaces with a range inside the text.
         unsafe {
-            let (format, face_weight) = self.slot(font, weight)?;
-            let layout = self.dw.CreateTextLayout(&utf16, &format, 0.0, 0.0)?;
+            let (slot, face_weight) = self.slot(font, weight)?;
+            let layout = self.dw.CreateTextLayout(&utf16, &slot.format, 0.0, 0.0)?;
             layout.SetFontSize(size, all)?;
             layout.SetFontWeight(DWRITE_FONT_WEIGHT(face_weight.clamp(1, 999) as i32), all)?;
             if let Ok(layout4) = layout.cast::<IDWriteTextLayout4>() {
@@ -507,7 +537,9 @@ impl Fonts {
                     axisTag: DWRITE_FONT_AXIS_TAG_WEIGHT,
                     value: f32::from(face_weight.clamp(1, 999)),
                 }];
-                let _ = layout4.SetFontAxisValues(&axes, all);
+                for range in slot.variable_ranges(text, font) {
+                    let _ = layout4.SetFontAxisValues(&axes, range);
+                }
             }
             layout.SetTypography(&self.features, all)?;
             if style.spacing != 0.0 {
@@ -563,6 +595,37 @@ fn style_of<L: Look>(kind: &Kind<L>) -> TextStyle {
     match kind {
         Kind::Styled { style, .. } => *style,
         _ => TextStyle::default(),
+    }
+}
+
+/// A face's format, and whether its own font and the one of its fallback have a weight axis.
+#[derive(Clone)]
+struct Slot {
+    format: IDWriteTextFormat,
+    variable: bool,
+    fallback_variable: bool,
+}
+
+impl Slot {
+    /// The parts of `text` that a font with a weight axis draws.
+    fn variable_ranges(&self, text: &str, face: Face) -> Vec<DWRITE_TEXT_RANGE> {
+        let mut ranges: Vec<DWRITE_TEXT_RANGE> = Vec::new();
+        let mut at = 0;
+        for c in text.chars() {
+            let length = c.len_utf16() as u32;
+            let fallback = face.fallback.is_some_and(|(matches, _)| matches(c));
+            if (fallback && self.fallback_variable) || (!fallback && self.variable) {
+                match ranges.last_mut() {
+                    Some(last) if last.startPosition + last.length == at => last.length += length,
+                    _ => ranges.push(DWRITE_TEXT_RANGE {
+                        startPosition: at,
+                        length,
+                    }),
+                }
+            }
+            at += length;
+        }
+        ranges
     }
 }
 
