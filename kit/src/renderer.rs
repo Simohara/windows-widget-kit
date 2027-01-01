@@ -65,6 +65,35 @@ const CLEAR: D2D1_COLOR_F = D2D1_COLOR_F {
     a: 0.0,
 };
 
+/// Grayscale text rendering parameters tuned by DPI: boosts contrast slightly on low-DPI (<=125%)
+/// screens so grayscale stems stay crisp without ClearType color fringing.
+fn text_rendering_params(
+    dw: &IDWriteFactory5,
+    monitor: Option<HMONITOR>,
+    scale: f32,
+) -> Result<IDWriteRenderingParams> {
+    // SAFETY: DirectWrite factory calls on live interfaces.
+    unsafe {
+        let base = match monitor.and_then(|m| dw.CreateMonitorRenderingParams(m).ok()) {
+            Some(p) => p,
+            None => dw.CreateRenderingParams()?,
+        };
+        let gamma = base.GetGamma();
+        let floor = if scale <= 1.25 { 0.85 } else { 0.5 };
+        let enhanced_contrast = base.GetEnhancedContrast().max(floor);
+        let params = dw.CreateCustomRenderingParams(
+            gamma,
+            enhanced_contrast,
+            enhanced_contrast,
+            0.0,
+            DWRITE_PIXEL_GEOMETRY_FLAT,
+            DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC,
+            DWRITE_GRID_FIT_MODE_ENABLED,
+        )?;
+        params.cast()
+    }
+}
+
 /// How far below the middle of its line box a text's baseline lies, in em: where CSS puts Microsoft
 /// YaHei UI's (half of ascent 2080 minus descent 521, of 2048). Shared by every font.
 const BASELINE: f32 = (2080.0 - 521.0) / 4096.0;
@@ -910,7 +939,11 @@ impl<L: Look> Renderer<L> {
                     r.buffers = [None, None];
                 }
                 if refresh_text || monitor != self.monitor || self.scale != r.scale {
-                    r.dc.SetTextRenderingParams(&self.fonts.dw.CreateMonitorRenderingParams(monitor)?);
+                    r.dc.SetTextRenderingParams(&text_rendering_params(
+                        &self.fonts.dw,
+                        Some(monitor),
+                        r.scale,
+                    )?);
                     r.buffers = [None, None];
                 }
                 self.scale = r.scale;
@@ -1055,12 +1088,10 @@ impl<L: Look> DeviceResources<L> {
             dc.SetTarget(&target);
             dc.SetDpi(dpi, dpi);
 
-            // System ClearType, with the parameters GDI and Explorer use on the window's monitor.
-            dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
-            if let Some(hwnd) = hwnd {
-                let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-                dc.SetTextRenderingParams(&fonts.dw.CreateMonitorRenderingParams(monitor)?);
-            }
+            // Grayscale antialiasing with symmetric natural rendering and DPI-tuned contrast (no ClearType fringing).
+            dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let monitor = hwnd.map(|h| MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST));
+            dc.SetTextRenderingParams(&text_rendering_params(&fonts.dw, monitor, scale)?);
 
             let brush = dc.CreateSolidColorBrush(&CLEAR, None)?;
             let round_stroke = d2d.CreateStrokeStyle(
@@ -1133,15 +1164,11 @@ impl<L: Look> DeviceResources<L> {
         }
     }
 
-    fn set_translucent(&mut self, translucent: bool) {
+    fn set_translucent(&mut self, _translucent: bool) {
         self.buffers = [None, None];
         // SAFETY: a state change on our own context.
         unsafe {
-            self.dc.SetTextAntialiasMode(if translucent {
-                D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE
-            } else {
-                D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE
-            });
+            self.dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         }
     }
 
