@@ -435,7 +435,7 @@ mod recovery_tests {
                 }
                 // with DirectComposition a translucent window keeps its swap chain and its styles
                 renderer.set_translucent(true);
-                assert!(renderer.resources.as_ref().is_some_and(|r| r.composed()));
+                assert!(renderer.resources.as_ref().is_some_and(|r| !r.bare()));
                 assert!(!renderer.layered());
                 assert_eq!(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0, 0);
                 Ok(())
@@ -650,6 +650,86 @@ mod recovery_tests {
             r.damage(&plain).is_none(),
             "PushGroup in previous buffers must force full redraw"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn without_composition_a_rounded_clip_cuts_to_its_rectangle() -> Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let fill = |rect, color| Kind::Fill {
+            rect,
+            radius: 0.0,
+            color: Color::hex(color, 1.0),
+        };
+        let kinds = [
+            fill(Rect::new(0.0, 0.0, 200.0, 120.0), 0xffffff),
+            Kind::PushClip {
+                rect: Rect::new(20.0, 20.0, 100.0, 60.0),
+                radius: 10.0,
+            },
+            fill(Rect::new(0.0, 0.0, 200.0, 120.0), 0xff0000),
+            Kind::PopClip,
+            fill(Rect::new(150.0, 90.0, 20.0, 20.0), 0x00ff00),
+        ];
+        let scene = Scene::<Plain> {
+            height: 120.0,
+            items: kinds.into_iter().zip(0..).map(|(kind, id)| Item { id, kind }).collect(),
+        };
+        // BGRA inside it, in its corner, past its edges, and after it
+        let seen = |(width, _, rows): (u32, u32, Vec<u8>), scale: f32| {
+            [(70.0, 50.0), (21.0, 21.0), (10.0, 50.0), (70.0, 90.0), (160.0, 100.0)].map(|(x, y)| {
+                let at = ((y * scale) as usize * width as usize + (x * scale) as usize) * 4;
+                [rows[at], rows[at + 1], rows[at + 2]]
+            })
+        };
+        let (white, red, green) = ([255, 255, 255], [0, 0, 255], [0, 255, 0]);
+        assert_eq!(seen(draw_offscreen(&scene, 200.0, 1.0, false)?, 1.0), [red, white, white, white, green]);
+        // SAFETY: a hidden test-owned window, destroyed after the renderer is released.
+        unsafe {
+            let (class, ex) = (w!("STATIC"), WS_EX_NOREDIRECTIONBITMAP);
+            let hwnd = CreateWindowExW(ex, class, w!(""), WS_POPUP, 0, 0, 600, 400, None, None, None, None)?;
+            WINE.set(true);
+            let drawn = (|| -> Result<_> {
+                let mut r = Renderer::<Plain>::plain(hwnd)?;
+                r.set_translucent(true);
+                assert!(r.prepare(hwnd, true)? && r.render(&scene)?);
+                let scale = r.scale();
+                Ok(seen(r.resources.as_ref().ok_or(Error::from(E_POINTER))?.read()?, scale))
+            })();
+            WINE.set(false);
+            DestroyWindow(hwnd)?;
+            assert_eq!(drawn?, [red, red, white, white, green]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn arcs_as_curves_run_where_the_arcs_do() -> Result<()> {
+        // SAFETY: read-only queries of geometries of our own.
+        unsafe {
+            let d2d: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let measure = |data: &str, curves: bool| -> Result<_> {
+                let path = path_geometry(&d2d, data, curves)?;
+                let b = path.GetBounds(None)?;
+                Ok(([b.left, b.top, b.right, b.bottom, path.ComputeLength(None, 0.001)?], path.GetSegmentCount()?))
+            };
+            for data in [
+                "M4 12A8 8 0 0 1 20 12",                  // half a circle
+                "M4 12A8 8 0 0 0 20 12",                  // the other half
+                "M20.8 14A9 9 0 1 1 10 3.2",              // the large arc
+                "M10.4 2.6A5.5 5.5 0 0 0 2.6 2.6",        // the small one, backwards
+                "M4 12a8 4 30 1 0 12 -4a8 4 30 0 1 4 8", // a turned ellipse, by relative points
+                "M4 12A2 1 0 0 0 20 12",                  // radii too short to reach
+                "M4 12A0 3 0 0 1 20 12",                  // no radius: a straight line
+            ] {
+                let ((arcs, _), (curves, segments)) = (measure(data, false)?, measure(data, true)?);
+                let off = arcs.iter().zip(curves).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+                assert!(off < 0.02, "{data}: {arcs:?} {curves:?}");
+                assert!(segments > 1 || data.contains("A0"), "{data}: still an arc");
+            }
+            // it goes nowhere: nothing to draw, and no broken numbers
+            assert!(path_geometry(&d2d, "M4 12A8 8 0 0 1 4 12L9 9", true)?.ComputeLength(None, 0.001)?.is_finite());
+        }
         Ok(())
     }
 

@@ -9,6 +9,7 @@ use crate::scene::{Align, Color, Face, Kind, Look, Rect, Scene, TextMeasure, Tex
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::f32::consts::{FRAC_PI_2, TAU};
 use std::hash::{Hash, Hasher};
 use std::mem::ManuallyDrop;
 use std::path::Path;
@@ -612,7 +613,55 @@ fn path_commands(data: &str) -> Vec<(u8, Vec<f32>)> {
 }
 
 /// Builds a geometry from SVG path data. Covers what the icons use: M L H V C A Z, absolute and relative.
-fn path_geometry(d2d: &ID2D1Factory1, data: &str) -> Result<ID2D1PathGeometry1> {
+/// An SVG arc as cubic curves of a quarter turn at most. `n`: both radii, the turn of the ellipse in degrees, whether
+/// it is the larger of the two arcs, and whether it runs clockwise (SVG 1.1, F.6.5).
+fn arc_curves(from: (f32, f32), to: (f32, f32), n: &[f32]) -> Vec<[(f32, f32); 3]> {
+    if n[0] == 0.0 || n[1] == 0.0 || from == to {
+        return vec![[from, to, to]];
+    }
+    let (sin, cos) = n[2].to_radians().sin_cos();
+    let middle = ((from.0 + to.0) / 2.0, (from.1 + to.1) / 2.0);
+    let half = (from.0 - middle.0, from.1 - middle.1);
+    // the start, with the ellipse turned upright and made a circle of radius 1, seen from the middle of both ends
+    let (x, y) = (
+        (cos * half.0 + sin * half.1) / n[0],
+        (cos * half.1 - sin * half.0) / n[1],
+    );
+    let grow = x.hypot(y).max(1.0); // radii too short to reach are stretched
+    let (rx, ry, x, y) = (n[0] * grow, n[1] * grow, x / grow, y / grow);
+    let square = x * x + y * y;
+    let (large, clockwise) = (n[3] != 0.0, n[4] != 0.0);
+    let away = ((1.0 - square) / square).max(0.0).sqrt() * if large == clockwise { -1.0 } else { 1.0 };
+    let (cx, cy) = (away * y, -away * x);
+    let start = (y - cy).atan2(x - cx);
+    let mut sweep = (-y - cy).atan2(-x - cx) - start;
+    if clockwise && sweep < 0.0 {
+        sweep += TAU;
+    } else if !clockwise && sweep > 0.0 {
+        sweep -= TAU;
+    }
+    let count = (sweep.abs() / FRAC_PI_2 - 0.001).ceil().max(1.0);
+    let step = sweep / count;
+    let pull = 4.0 / 3.0 * (step / 4.0).tan();
+    let place = |x: f32, y: f32| {
+        let (x, y) = ((x + cx) * rx, (y + cy) * ry);
+        (middle.0 + cos * x - sin * y, middle.1 + sin * x + cos * y)
+    };
+    (0..count as u32)
+        .map(|i| {
+            let (s0, c0) = (start + step * i as f32).sin_cos();
+            let (s1, c1) = (start + step * (i + 1) as f32).sin_cos();
+            [
+                place(c0 - pull * s0, s0 + pull * c0),
+                place(c1 + pull * s1, s1 - pull * c1),
+                place(c1, s1),
+            ]
+        })
+        .collect()
+}
+
+/// `curves`: arcs are drawn as curves, for a Direct2D without arcs.
+fn path_geometry(d2d: &ID2D1Factory1, data: &str, curves: bool) -> Result<ID2D1PathGeometry1> {
     let point = |p: (f32, f32)| Vector2 { X: p.0, Y: p.1 };
     // SAFETY: geometry-sink calls between Open and Close, with segment structs that live across each call.
     unsafe {
@@ -660,6 +709,15 @@ fn path_geometry(d2d: &ID2D1Factory1, data: &str) -> Result<ID2D1PathGeometry1> 
                             point2: point((base.0 + n[2], base.1 + n[3])),
                             point3: point(end),
                         }),
+                        b'A' if curves => {
+                            for [a, b, c] in arc_curves(at, end, n) {
+                                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                                    point1: point(a),
+                                    point2: point(b),
+                                    point3: point(c),
+                                });
+                            }
+                        }
                         b'A' => sink.AddArc(&D2D1_ARC_SEGMENT {
                             point: point(end),
                             size: D2D_SIZE_F {
@@ -1082,7 +1140,7 @@ impl<L: Look> Renderer<L> {
             self.translucent = translucent;
             match &mut self.resources {
                 // without DirectComposition it decides the way to the screen, which `prepare` then sets up anew
-                Some(r) if r.plain && !r.composed() => self.resources = None,
+                Some(r) if r.plain && r.bare() => self.resources = None,
                 Some(r) => r.set_translucent(translucent),
                 None => {}
             }
@@ -1374,9 +1432,10 @@ impl<L: Look> DeviceResources<L> {
         }
     }
 
-    /// Whether DirectComposition shows the frames, which takes translucent and opaque ones alike.
-    fn composed(&self) -> bool {
-        self.screen.as_ref().is_some_and(|screen| screen.composition.is_some())
+    /// Whether the window does without DirectComposition, as on Wine, whose Direct2D has no layers and before 11.10
+    /// no arcs. Those calls return nothing to tell it by.
+    fn bare(&self) -> bool {
+        self.layered.is_some() || self.screen.as_ref().is_some_and(|screen| screen.composition.is_none())
     }
 
     /// Left edge of the scene box in the target.
@@ -2215,12 +2274,13 @@ impl<L: Look> DeviceResources<L> {
                     self.dc.SetTransform(&base_tx);
                 }
                 Kind::PushClip { rect: r, radius } => {
-                    if *radius > 0.0 {
+                    let layer = *radius > 0.0 && !self.bare(); // square corners where there are no layers
+                    if layer {
                         let mask: ID2D1Geometry = self
                             .d2d
                             .CreateRoundedRectangleGeometry(&rounded(rect(*r), *radius))?
                             .into();
-                        let mut layer = D2D1_LAYER_PARAMETERS1 {
+                        let mut parameters = D2D1_LAYER_PARAMETERS1 {
                             contentBounds: rect(*r),
                             geometricMask: ManuallyDrop::new(Some(mask)),
                             maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
@@ -2230,13 +2290,13 @@ impl<L: Look> DeviceResources<L> {
                             // Starting from what is already drawn lets text over an opaque fill keep ClearType.
                             layerOptions: D2D1_LAYER_OPTIONS1_INITIALIZE_FROM_BACKGROUND,
                         };
-                        self.dc.PushLayer(&layer, None);
-                        ManuallyDrop::drop(&mut layer.geometricMask); // the context holds its own reference
+                        self.dc.PushLayer(&parameters, None);
+                        ManuallyDrop::drop(&mut parameters.geometricMask); // the context holds its own reference
                     } else {
                         self.dc
                             .PushAxisAlignedClip(&bleed(*r), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                     }
-                    clips.push(*radius > 0.0);
+                    clips.push(layer);
                 }
                 Kind::PopClip => {
                     // A pop without a push is ignored: it must not close the frame clip.
@@ -2347,7 +2407,7 @@ impl<L: Look> DeviceResources<L> {
         if let Some(geometry) = self.icons.get(&icon) {
             return Ok(geometry.clone());
         }
-        let geometry = path_geometry(&self.d2d, L::icon(icon))?;
+        let geometry = path_geometry(&self.d2d, L::icon(icon), self.bare())?;
         self.icons.insert(icon, geometry.clone());
         Ok(geometry)
     }
