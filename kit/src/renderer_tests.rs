@@ -243,20 +243,11 @@ mod recovery_tests {
     }
 
     #[test]
-    fn a_missing_ui_font_gives_way_to_the_one_it_is_cut_from() -> Result<()> {
-        let fonts = Fonts::new(&[])?;
-        assert_eq!(fonts.installed("Microsoft YaHei UI")?, "Microsoft YaHei UI");
-        assert_eq!(fonts.installed("Tahoma UI")?, "Tahoma");
-        assert_eq!(fonts.installed("No Such Font")?, "No Such Font");
-        Ok(())
-    }
-
-    #[test]
     fn without_composition_what_shows_the_desktop_is_layered_and_the_rest_is_not() -> Result<()> {
         use windows::Win32::UI::WindowsAndMessaging::*;
         // SAFETY: hidden test-owned windows, destroyed after the renderers are released.
         unsafe {
-            NO_COMPOSITION.set(true);
+            WINE.set(true);
             let result = (|| -> Result<()> {
                 for plain in [true, false] {
                     let hwnd = CreateWindowExW(
@@ -341,7 +332,7 @@ mod recovery_tests {
                 }
                 Ok(())
             })();
-            NO_COMPOSITION.set(false);
+            WINE.set(false);
             result
         }
     }
@@ -654,6 +645,57 @@ mod recovery_tests {
             r.damage(&plain).is_none(),
             "PushGroup in previous buffers must force full redraw"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn without_the_systems_font_fallback_no_line_turns_into_boxes() -> Result<()> {
+        #[derive(Clone, PartialEq, Debug)]
+        struct Missing;
+        impl Look for Missing {
+            type Id = u8;
+            type Font = ();
+            type Icon = ();
+            type Image = ();
+            fn font_files() -> &'static [&'static [u8]] {
+                &[]
+            }
+            fn face(_: ()) -> Face {
+                Face {
+                    family: "Bahnschrift",
+                    max_weight: 700,
+                    fallback: Some((|c| c >= '\u{2e80}', "No Such Font")),
+                }
+            }
+            fn icon(_: ()) -> &'static str {
+                ""
+            }
+            fn image(_: ()) -> &'static [u8] {
+                &[]
+            }
+        }
+        let draw = |text: &str| {
+            let text = Kind::Text {
+                text: text.into(),
+                x: 4.0,
+                y: 20.0,
+                align: Align::Left,
+                font: (),
+                size: 17.0,
+                weight: 400,
+                line_height: 0.0,
+                color: Color::hex(0xffffff, 1.0),
+            };
+            let items = vec![Item { id: 0, kind: text }];
+            draw_offscreen(&Scene::<Missing> { height: 40.0, items }, 100.0, 1.0, false)
+        };
+        WINE.set(true);
+        let drawn = ["\u{2192}", "\u{2190}", "\u{4e2d}", "\u{6587}"].map(draw);
+        WINE.set(false);
+        let [right, left, zhong, wen] = drawn;
+        // boxes would all look alike: neither what the face's own range leaves out nor what its font lacks is one
+        assert!(right? != left?);
+        assert!(zhong? != wen?);
         Ok(())
     }
 

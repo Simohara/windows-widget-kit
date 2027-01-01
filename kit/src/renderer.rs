@@ -433,47 +433,43 @@ impl Fonts {
         Ok((format, weight.min(face.max_weight)))
     }
 
-    /// `family`, or its name without " UI" where there is no such font: Wine has Microsoft YaHei, but not its UI cut.
-    fn installed(&self, family: &'static str) -> Result<&'static str> {
-        let Some(short) = family.strip_suffix(" UI") else {
-            return Ok(family);
-        };
-        let name: Vec<u16> = family.encode_utf16().chain(Some(0)).collect();
-        let name = PCWSTR(name.as_ptr());
-        let (mut index, mut exists) = (0, BOOL(0));
-        // SAFETY: Read-only lookup in a live collection with local out-parameters.
-        unsafe {
-            self.collection(name)?.FindFamilyName(name, &mut index, &mut exists)?;
-        }
-        Ok(if exists.as_bool() { family } else { short })
-    }
-
     /// Adds the face's own mapping and the system's to the format's font fallback.
     fn add_fallback(&self, format: &IDWriteTextFormat, matches: fn(char) -> bool, family: &'static str) -> Result<()> {
         let ranges = fallback_ranges(matches);
-        let family: Vec<u16> = self.installed(family)?.encode_utf16().chain(Some(0)).collect();
+        let family: Vec<u16> = family.encode_utf16().chain(Some(0)).collect();
+        let collection = self.collection(PCWSTR(family.as_ptr()))?;
         // SAFETY: The range and family allocations outlive the synchronous DirectWrite calls.
         unsafe {
-            let fallback = self.dw.CreateFontFallbackBuilder()?;
-            fallback.AddMapping(
-                &ranges,
-                &[family.as_ptr()],
-                &self.collection(PCWSTR(family.as_ptr()))?,
-                None,
-                None,
-                1.0,
-            )?;
-            // Wine cannot add the system's; the face's own goes in without them there.
-            if let Err(error) = fallback.AddMappings(&self.dw.GetSystemFontFallback()?)
-                && !unsupported(&error)
-            {
-                return Err(error);
+            let mut fallback = self.dw.CreateFontFallbackBuilder()?;
+            fallback.AddMapping(&ranges, &[family.as_ptr()], &collection, None, None, 1.0)?;
+            match self.add_system(&fallback) {
+                // Wine cannot add the system's, and draws the rest of a line as boxes from the first character
+                // that no font is named for: there one mapping takes them all.
+                Err(error) if unsupported(&error) => {
+                    let all = DWRITE_UNICODE_RANGE {
+                        first: 0,
+                        last: 0x10ffff,
+                    };
+                    let families = [family.as_ptr(), w!("Microsoft YaHei").0, w!("SimSun").0];
+                    fallback = self.dw.CreateFontFallbackBuilder()?;
+                    fallback.AddMapping(&[all], &families, &collection, None, None, 1.0)?;
+                }
+                result => result?,
             }
             format
                 .cast::<IDWriteTextFormat1>()?
                 .SetFontFallback(&fallback.CreateFontFallback()?)?;
         }
         Ok(())
+    }
+
+    fn add_system(&self, fallback: &IDWriteFontFallbackBuilder) -> Result<()> {
+        #[cfg(test)]
+        if WINE.get() {
+            return Err(Error::from(E_NOTIMPL));
+        }
+        // SAFETY: both are live interfaces of this factory.
+        unsafe { fallback.AddMappings(&self.dw.GetSystemFontFallback()?) }
     }
 
     /// A one-line layout, its width, and its line baseline. `None` when there is nothing to draw:
@@ -703,8 +699,8 @@ thread_local! {
 }
 #[cfg(test)]
 thread_local! {
-    /// Answers as Wine does, which has no DirectComposition.
-    static NO_COMPOSITION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Answers as Wine does, which has neither DirectComposition nor the system's mappings for a font fallback.
+    static WINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Prefer hardware on this UI thread (default). Call before creating windows to restore a
@@ -857,7 +853,7 @@ impl Screen {
         desc: &DXGI_SWAP_CHAIN_DESC1,
     ) -> Result<(IDXGISwapChain1, Composition)> {
         #[cfg(test)]
-        if NO_COMPOSITION.get() {
+        if WINE.get() {
             return Err(Error::from(E_NOTIMPL));
         }
         // SAFETY: swap-chain and composition setup; every pointer passed is a live local and `hwnd` is the
