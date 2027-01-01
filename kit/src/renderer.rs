@@ -1558,6 +1558,10 @@ impl<L: Look> DeviceResources<L> {
                         );
                     }
                     self.dc.SetTransform(&Matrix3x2::identity());
+                } else if region.is_some() {
+                    self.dc.PopAxisAlignedClip();
+                }
+                if region.is_none() && !self.plain {
                     // What floats above the window goes last, over the window's shadow. A change up there
                     // always redraws the whole frame (`damage` treats it as touching the top edge).
                     for item in &scene.items {
@@ -1571,8 +1575,6 @@ impl<L: Look> DeviceResources<L> {
                         }
                         self.dc.SetTransform(&prev);
                     }
-                } else if region.is_some() {
-                    self.dc.PopAxisAlignedClip();
                 }
             }
             self.dc.EndDraw(None, None)?;

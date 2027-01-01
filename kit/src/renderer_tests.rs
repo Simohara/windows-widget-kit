@@ -25,6 +25,9 @@ mod recovery_tests {
         type Font = ();
         type Icon = ();
         type Image = ();
+        fn floats(id: u8) -> bool {
+            id == FLOATING
+        }
         fn font_files() -> &'static [&'static [u8]] {
             &[]
         }
@@ -42,12 +45,40 @@ mod recovery_tests {
             &[]
         }
     }
+    const FLOATING: u8 = 255;
     const CONFIG: Config = Config {
         width: 240.0,
         height: 200.0,
         head: 12.0,
         radius: 6.0,
     };
+
+    #[test]
+    fn floating_items_are_drawn_without_the_shadow_too() -> Result<()> {
+        let scene = Scene::<Plain> {
+            height: 200.0,
+            items: vec![Item {
+                id: FLOATING,
+                kind: Kind::Fill {
+                    rect: Rect::new(10.0, -10.0, 20.0, 8.0),
+                    radius: 0.0,
+                    color: Color::hex(0xff0000, 1.0),
+                },
+            }],
+        };
+        for shadow in [true, false] {
+            let fonts = Fonts::new(&[])?;
+            let mut r = DeviceResources::<Plain>::build(None, fonts, CONFIG, false, window_size(CONFIG, 1.0), 1.0)?;
+            if !shadow {
+                r.shadow = None; // what Wine's refused command lists leave
+            }
+            r.render(&scene)?;
+            let (w, _, pixels) = r.read()?;
+            let at = ((CONFIG.top() as u32 - 6) * w + MARGIN as u32 + 20) as usize * 4;
+            assert_eq!(pixels[at..at + 4], [0, 0, 255, 255], "shadow {shadow}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn hardware_is_default_and_failed_setup_retries_only_once_on_warp() {
